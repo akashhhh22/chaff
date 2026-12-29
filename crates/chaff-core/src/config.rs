@@ -1,0 +1,74 @@
+//! Configuration defaults for Chaff (`SPEC.md` thresholds).
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{ConfidenceScore, ExecutionMode};
+
+/// Tunable policy and signal thresholds for gallery scanning, planning, and compaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChaffConfig {
+    /// Max downscaled preview edge in pixels (`REQ-ARCH-003`).
+    pub preview_max_edge: u32,
+    /// Maximum `dHash` Hamming distance for near-duplicates (`REQ-DUP-002`).
+    pub near_dup_max_dhash_distance: u32,
+    /// Maximum `pHash` Hamming distance for near-duplicates (`REQ-DUP-002`).
+    pub near_dup_max_phash_distance: u32,
+    /// Maximum capture timestamp gap in seconds for camera bursts (`REQ-DUP-003`).
+    pub burst_window_secs: u64,
+    /// Maximum perceptual hash distance within a burst sequence (`REQ-DUP-003`).
+    pub burst_max_hash_distance: u32,
+    /// Maximum mean grayscale luma (`0..=255`) for pocket-dark detection (`REQ-BLUR-001`).
+    pub pocket_dark_max_mean_luma: f32,
+    /// Maximum 99th-percentile luma (`0..=255`) for pocket-dark detection (`REQ-BLUR-001`).
+    pub pocket_dark_max_p99_luma: u8,
+    /// Minimum fraction (`0.0..=1.0`) of clipped pixels (`luma >= 248`) for flash blowout (`REQ-BLUR-002`).
+    pub overexposed_min_clipped_ratio: f32,
+    /// Minimum global 3x3 Laplacian variance for sharp camera photos (`REQ-BLUR-003`).
+    pub blur_global_laplacian_min: f32,
+    /// Minimum center-crop 3x3 Laplacian variance for sharp subjects (`REQ-BLUR-003`).
+    pub blur_center_laplacian_min: f32,
+    /// Screenshot Time-To-Live in seconds before expiration (`REQ-SHOT-002`, default `24h`).
+    pub screenshot_ttl_secs: u64,
+    /// Minimum `MemeScore` required to classify an unlocked asset as meme clutter (`REQ-MEME-001`).
+    pub meme_score_threshold: ConfidenceScore,
+    /// Minimum face detection confidence to attach `ProtectionLock::FaceShieldProtected` (`REQ-MEME-002`).
+    pub face_shield_min_confidence: ConfidenceScore,
+    /// Opt-in permanent meme deletion policy (`REQ-MEME-003`, false = `AutoTrash` default).
+    pub meme_auto_purge: bool,
+    /// Minimum file size in bytes eligible for Ghost Diet compaction (`REQ-DIET-001`).
+    pub ghost_diet_min_bytes: u64,
+    /// Optional max pixel dimension cap during Ghost Diet re-encode (`REQ-DIET-001`).
+    pub ghost_diet_max_edge: Option<u32>,
+    /// Target JPEG quality (`1..=100`) for Ghost Diet re-encode (`REQ-DIET-001`).
+    pub ghost_diet_jpeg_quality: u8,
+    /// Minimum size-reduction percentage required to commit Ghost Diet (`REQ-DIET-002`, `25%`).
+    pub ghost_diet_min_savings_pct: u8,
+    /// Default execution mode when running cleanup (`REQ-DEL-001..003`).
+    pub default_execution_mode: ExecutionMode,
+}
+
+impl Default for ChaffConfig {
+    fn default() -> Self {
+        Self {
+            preview_max_edge: 256,
+            near_dup_max_dhash_distance: 8,
+            near_dup_max_phash_distance: 10,
+            burst_window_secs: 3,
+            burst_max_hash_distance: 14,
+            pocket_dark_max_mean_luma: 15.0,
+            pocket_dark_max_p99_luma: 38,
+            overexposed_min_clipped_ratio: 0.80,
+            blur_global_laplacian_min: 35.0,
+            blur_center_laplacian_min: 45.0,
+            screenshot_ttl_secs: 86_400,
+            meme_score_threshold: ConfidenceScore::clamped(70),
+            face_shield_min_confidence: ConfidenceScore::clamped(60),
+            meme_auto_purge: false,
+            ghost_diet_min_bytes: 1_500_000,
+            ghost_diet_max_edge: Some(2560),
+            ghost_diet_jpeg_quality: 80,
+            ghost_diet_min_savings_pct: 25,
+            default_execution_mode: ExecutionMode::StageToTrash,
+        }
+    }
+}
