@@ -1,4 +1,4 @@
-//! Domain error types for Chaff (`REQ-TYPE-002`, `REQ-TYPE-004`, `REQ-TYPE-005`).
+//! Domain error types for Chaff (`REQ-TYPE-002`, `REQ-TYPE-004`, `REQ-TYPE-005`, `REQ-DUP-001..003`).
 
 use std::path::PathBuf;
 
@@ -38,6 +38,14 @@ pub enum ChaffError {
         "action plan byte total mismatch: declared {declared} bytes, computed {computed} bytes"
     )]
     InconsistentPlanTotals { declared: u64, computed: u64 },
+
+    /// Image or target resize dimensions were zero (`REQ-ARCH-003`, `REQ-DUP-002`).
+    #[error("invalid image dimensions {width}x{height}: width and height must be non-zero")]
+    InvalidImageDimensions { width: u32, height: u32 },
+
+    /// SIMD downscaling failure from `fast_image_resize` (`REQ-ARCH-003`, `REQ-DUP-002`).
+    #[error("image resize error: {0}")]
+    ResizeFailed(String),
 
     /// Underlying filesystem I/O failure.
     #[error("filesystem I/O error: {0}")]
