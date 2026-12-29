@@ -4,8 +4,11 @@ pub mod bktree;
 pub mod cluster;
 pub mod config;
 pub mod error;
+pub mod exif;
 pub mod hash;
 pub mod model;
+pub mod quality;
+pub mod screenshot;
 
 pub use bktree::{BkMatch, BkTree};
 pub use cluster::{
@@ -15,6 +18,7 @@ pub use cluster::{
 };
 pub use config::ChaffConfig;
 pub use error::ChaffError;
+pub use exif::{parse_camera_exif_from_bytes, parse_camera_exif_from_reader};
 pub use hash::{
     GrayPreview, center_crop_laplacian_variance, compute_dhash, compute_perceptual_hash,
     compute_phash, downscale_grayscale, downscale_grayscale_max_edge, hash_bytes_blake3,
@@ -24,6 +28,11 @@ pub use model::{
     ActionKind, ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, ExecutionMode,
     ExecutionReport, FolderOrigin, MediaId, MediaItem, PerceptualHash, PlannedAction,
     ProtectionLock, UndoEntry, UndoManifest,
+};
+pub use quality::{LumaStats, classify_quality_defect, compute_luma_stats, sweep_quality_defects};
+pub use screenshot::{
+    compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot,
+    sweep_expired_screenshots,
 };
 
 /// Workspace stub marker preserved for `chaff-cli` prior to CLI milestone.

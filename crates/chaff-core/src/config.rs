@@ -19,15 +19,27 @@ pub struct ChaffConfig {
     pub burst_max_hash_distance: u32,
     /// Maximum mean grayscale luma (`0..=255`) for pocket-dark detection (`REQ-BLUR-001`).
     pub pocket_dark_max_mean_luma: f32,
+    /// Maximum grayscale standard deviation for pocket-dark detection (`REQ-BLUR-001`).
+    pub pocket_dark_max_std_dev: f32,
     /// Maximum 99th-percentile luma (`0..=255`) for pocket-dark detection (`REQ-BLUR-001`).
     pub pocket_dark_max_p99_luma: u8,
     /// Minimum fraction (`0.0..=1.0`) of clipped pixels (`luma >= 248`) for flash blowout (`REQ-BLUR-002`).
     pub overexposed_min_clipped_ratio: f32,
+    /// Minimum mean luma (`0..=255`) triggering washed-out flash check (`REQ-BLUR-002`).
+    pub overexposed_min_mean_luma: f32,
+    /// Maximum grayscale standard deviation for washed-out flash blowout (`REQ-BLUR-002`).
+    pub overexposed_max_std_dev: f32,
     /// Minimum global 3x3 Laplacian variance for sharp camera photos (`REQ-BLUR-003`).
     pub blur_global_laplacian_min: f32,
     /// Minimum center-crop 3x3 Laplacian variance for sharp subjects (`REQ-BLUR-003`).
     pub blur_center_laplacian_min: f32,
-    /// Screenshot Time-To-Live in seconds before expiration (`REQ-SHOT-002`, default `24h`).
+    /// Minimum tall portrait aspect ratio (`height / width`) for heuristic screenshot detection (`REQ-SHOT-001`).
+    pub screenshot_min_aspect_ratio: f32,
+    /// Minimum flat adjacent UI pixel ratio (`0.0..=1.0`) for heuristic screenshot detection (`REQ-SHOT-001`).
+    pub screenshot_min_flat_ui_ratio: f32,
+    /// Screenshot Time-To-Live in hours before expiration (`REQ-SHOT-002`, default `24` hours).
+    pub screenshot_ttl_hours: u64,
+    /// Screenshot Time-To-Live in seconds before expiration (`REQ-SHOT-002`, default `86_400` seconds).
     pub screenshot_ttl_secs: u64,
     /// Minimum `MemeScore` required to classify an unlocked asset as meme clutter (`REQ-MEME-001`).
     pub meme_score_threshold: ConfidenceScore,
@@ -47,6 +59,18 @@ pub struct ChaffConfig {
     pub default_execution_mode: ExecutionMode,
 }
 
+impl ChaffConfig {
+    /// Resolves the active screenshot TTL duration in seconds, honoring explicit overrides
+    /// to either `screenshot_ttl_hours` or `screenshot_ttl_secs` (`REQ-SHOT-002`).
+    pub const fn effective_screenshot_ttl_secs(&self) -> u64 {
+        if self.screenshot_ttl_hours != 24 {
+            self.screenshot_ttl_hours.saturating_mul(3_600)
+        } else {
+            self.screenshot_ttl_secs
+        }
+    }
+}
+
 impl Default for ChaffConfig {
     fn default() -> Self {
         Self {
@@ -56,10 +80,16 @@ impl Default for ChaffConfig {
             burst_window_secs: 3,
             burst_max_hash_distance: 14,
             pocket_dark_max_mean_luma: 15.0,
+            pocket_dark_max_std_dev: 12.0,
             pocket_dark_max_p99_luma: 38,
             overexposed_min_clipped_ratio: 0.80,
+            overexposed_min_mean_luma: 238.0,
+            overexposed_max_std_dev: 18.0,
             blur_global_laplacian_min: 35.0,
             blur_center_laplacian_min: 45.0,
+            screenshot_min_aspect_ratio: 1.9,
+            screenshot_min_flat_ui_ratio: 0.55,
+            screenshot_ttl_hours: 24,
             screenshot_ttl_secs: 86_400,
             meme_score_threshold: ConfidenceScore::clamped(70),
             face_shield_min_confidence: ConfidenceScore::clamped(60),
