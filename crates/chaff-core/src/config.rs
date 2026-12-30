@@ -54,6 +54,8 @@ pub struct ChaffConfig {
     /// Opt-in permanent meme deletion policy (`REQ-MEME-003`, false = `AutoTrash` default).
     pub meme_auto_purge: bool,
     /// Minimum file size in bytes eligible for Ghost Diet compaction (`REQ-DIET-001`).
+    pub diet_min_bytes: u64,
+    /// Alias preserved for Milestone 1 config defaults (`REQ-DIET-001`).
     pub ghost_diet_min_bytes: u64,
     /// Optional max pixel dimension cap during Ghost Diet re-encode (`REQ-DIET-001`).
     pub ghost_diet_max_edge: Option<u32>,
@@ -95,6 +97,16 @@ impl ChaffConfig {
             self.face_shield_min_confidence
         }
     }
+
+    /// Resolves the active Ghost Diet minimum byte size threshold (`REQ-DIET-001`), honoring
+    /// explicit overrides to either `diet_min_bytes` or `ghost_diet_min_bytes`.
+    pub const fn effective_diet_min_bytes(&self) -> u64 {
+        if self.diet_min_bytes != 1_500_000 {
+            self.diet_min_bytes
+        } else {
+            self.ghost_diet_min_bytes
+        }
+    }
 }
 
 impl Default for ChaffConfig {
@@ -123,6 +135,7 @@ impl Default for ChaffConfig {
             face_shield_threshold: ConfidenceScore::clamped(60),
             face_shield_min_confidence: ConfidenceScore::clamped(60),
             meme_auto_purge: false,
+            diet_min_bytes: 1_500_000,
             ghost_diet_min_bytes: 1_500_000,
             ghost_diet_max_edge: Some(2560),
             ghost_diet_jpeg_quality: 80,

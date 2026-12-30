@@ -3,7 +3,9 @@
 pub mod bktree;
 pub mod cluster;
 pub mod config;
+pub mod diet;
 pub mod error;
+pub mod executor;
 pub mod exif;
 pub mod hash;
 pub mod meme;
@@ -18,7 +20,14 @@ pub use cluster::{
     record_duplicate_and_burst_plan, score_image_quality,
 };
 pub use config::ChaffConfig;
+pub use diet::{
+    DietOutcome, plan_diet_candidates, select_diet_candidates, shrink_image_atomic,
+    sibling_temp_path,
+};
 pub use error::ChaffError;
+pub use executor::{
+    LocalFsExecutor, MediaActionExecutor, UndoReport, execute_plan, undo_run,
+};
 pub use exif::{parse_camera_exif_from_bytes, parse_camera_exif_from_reader};
 pub use hash::{
     GrayPreview, center_crop_laplacian_variance, compute_dhash, compute_perceptual_hash,

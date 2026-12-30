@@ -362,6 +362,10 @@ pub enum ActionKind {
 }
 
 impl ActionKind {
+    /// Alias for [`ActionKind::GhostDiet`] atomic shrink-in-place compaction (`REQ-DIET-001..003`).
+    #[allow(non_upper_case_globals)]
+    pub const ShrinkInPlace: Self = Self::GhostDiet;
+
     /// Returns `true` for destructive removals (`AutoTrash` or `AutoPurge`).
     pub const fn is_destructive(self) -> bool {
         matches!(self, Self::AutoTrash | Self::AutoPurge)
