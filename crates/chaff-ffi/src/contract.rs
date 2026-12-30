@@ -1,17 +1,77 @@
-//! Pure-Rust panic-safe JSON contract for the Android JNI bridge (`REQ-AND-003..005`).
+//! Pure-Rust panic-safe JSON contract for the Android JNI bridge (`REQ-AND-003..006`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaff_core::{
-    ActionKind, ChaffConfig, ClutterKind, ConfidenceScore, DietOutcome, FaceDetector, FolderOrigin,
-    HeuristicFaceDetector, IngestedRecord, MediaId, MediaItem, NoopFaceDetector, PlannedAction,
-    ProtectionLock, ScanEntryInput, ScanReport, ScanResult, ScanWarning, discover_media_files,
-    finalize_ingested_records, ingest_entries_chunk, scan_entries_and_plan, shrink_image_atomic,
+    ActionKind, CameraExif, ChaffConfig, ClutterKind, ConfidenceScore, DietOutcome, Disposition,
+    FaceDetector, FolderOrigin, HeuristicFaceDetector, IngestedRecord, LumaStats, MediaId,
+    MediaItem, MemeAssessment, MemeSignal, NoopFaceDetector, PerceptualHash, PlannedAction,
+    ProtectionLock, QualityScore, ScanEntryInput, ScanReport, ScanResult, ScanWarning,
+    discover_media_files, finalize_ingested_records, ingest_entries_chunk, scan_entries_and_plan,
+    shrink_image_atomic,
 };
 use serde::{Deserialize, Serialize};
+
+/// Lossless string serializer/deserializer for unsigned 64-bit IDs and perceptual hashes
+/// crossing Android's `org.json.JSONObject` boundary (`REQ-AND-006`).
+mod u64_decimal_str {
+    use std::fmt;
+
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct U64StrVisitor;
+
+        impl de::Visitor<'_> for U64StrVisitor {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a lossless decimal or 0x-hex u64 string")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let trimmed = v.trim();
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16).map_err(E::custom)
+                } else {
+                    trimmed.parse::<u64>().map_err(E::custom)
+                }
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(v)
+            }
+        }
+
+        deserializer.deserialize_any(U64StrVisitor)
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
 
 const STATIC_SERIALIZE_ERR_JSON: &str =
     r#"{"ok":false,"error":"internal FFI JSON serialization failure"}"#;
@@ -77,9 +137,10 @@ pub struct ScanRequest {
     pub diet_min_bytes: Option<u64>,
 }
 
-/// Actionable item mapped 1-to-1 back to its Android `MediaStore` `content_uri` (`REQ-AND-004`).
+/// Actionable item mapped 1-to-1 back to its Android `MediaStore` `content_uri` (`REQ-AND-004`, `REQ-AND-006`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedUriAction {
+    #[serde(with = "u64_decimal_str")]
     pub media_id: u64,
     pub path: String,
     pub content_uri: Option<String>,
@@ -92,9 +153,10 @@ pub struct PlannedUriAction {
     pub reclaimable_bytes: u64,
 }
 
-/// Full per-item transparency summary including shielded family photos (`REQ-AND-004`).
+/// Full per-item transparency summary including shielded family photos (`REQ-AND-004`, `REQ-AND-006`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScannedItemSummary {
+    #[serde(with = "u64_decimal_str")]
     pub media_id: u64,
     pub path: String,
     pub content_uri: Option<String>,
@@ -141,18 +203,144 @@ pub struct IngestChunkRequest {
     pub meme_threshold: Option<u8>,
 }
 
+/// FFI-safe 64-bit perceptual hash DTO encoding `dhash` and `phash` as lossless decimal strings (`REQ-AND-006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerceptualHashDto {
+    #[serde(with = "u64_decimal_str")]
+    pub dhash: u64,
+    #[serde(with = "u64_decimal_str")]
+    pub phash: u64,
+}
+
+/// FFI-safe [`MediaItem`] DTO encoding `id` and `perceptual_hash` as lossless decimal strings (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaItemDto {
+    #[serde(with = "u64_decimal_str")]
+    pub id: u64,
+    pub path: PathBuf,
+    pub byte_size: u64,
+    pub modified_at_unix_secs: u64,
+    pub dimensions: (u32, u32),
+    pub origin: FolderOrigin,
+    pub exif: Option<CameraExif>,
+    pub blake3_hash: [u8; 32],
+    pub perceptual_hash: PerceptualHashDto,
+    #[serde(default)]
+    pub protection_locks: BTreeSet<ProtectionLock>,
+}
+
+/// FFI-safe [`MemeAssessment`] DTO encoding `media_id` as a lossless decimal string (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemeAssessmentDto {
+    #[serde(with = "u64_decimal_str")]
+    pub media_id: u64,
+    pub meme_score: ConfidenceScore,
+    pub face_confidence: ConfidenceScore,
+    pub face_shield_triggered: bool,
+    pub signals: Vec<MemeSignal>,
+    pub recommended_disposition: Disposition,
+}
+
+/// FFI-safe [`IngestedRecord`] DTO safe for round-tripping through Android `org.json.JSONObject` (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestedRecordDto {
+    pub item: MediaItemDto,
+    pub content_uri: Option<String>,
+    pub quality_score: QualityScore,
+    pub luma_stats: LumaStats,
+    pub flat_ui_ratio: f32,
+    pub meme_assessment: MemeAssessmentDto,
+    #[serde(default = "default_true")]
+    pub exact_hash_computed: bool,
+}
+
+impl From<IngestedRecord> for IngestedRecordDto {
+    fn from(rec: IngestedRecord) -> Self {
+        let locks = rec.item.protection_locks().clone();
+        Self {
+            item: MediaItemDto {
+                id: rec.item.id.get(),
+                path: rec.item.path,
+                byte_size: rec.item.byte_size,
+                modified_at_unix_secs: rec.item.modified_at_unix_secs,
+                dimensions: rec.item.dimensions,
+                origin: rec.item.origin,
+                exif: rec.item.exif,
+                blake3_hash: rec.item.blake3_hash,
+                perceptual_hash: PerceptualHashDto {
+                    dhash: rec.item.perceptual_hash.dhash,
+                    phash: rec.item.perceptual_hash.phash,
+                },
+                protection_locks: locks,
+            },
+            content_uri: rec.content_uri,
+            quality_score: rec.quality_score,
+            luma_stats: rec.luma_stats,
+            flat_ui_ratio: rec.flat_ui_ratio,
+            meme_assessment: MemeAssessmentDto {
+                media_id: rec.meme_assessment.media_id.get(),
+                meme_score: rec.meme_assessment.meme_score,
+                face_confidence: rec.meme_assessment.face_confidence,
+                face_shield_triggered: rec.meme_assessment.face_shield_triggered,
+                signals: rec.meme_assessment.signals,
+                recommended_disposition: rec.meme_assessment.recommended_disposition,
+            },
+            exact_hash_computed: rec.exact_hash_computed,
+        }
+    }
+}
+
+impl From<IngestedRecordDto> for IngestedRecord {
+    fn from(dto: IngestedRecordDto) -> Self {
+        let mut item = MediaItem::new(
+            MediaId::new(dto.item.id),
+            dto.item.path,
+            dto.item.byte_size,
+            dto.item.modified_at_unix_secs,
+            dto.item.dimensions,
+            dto.item.origin,
+            dto.item.exif,
+            dto.item.blake3_hash,
+            PerceptualHash::new(dto.item.perceptual_hash.dhash, dto.item.perceptual_hash.phash),
+        );
+        for lock in dto.item.protection_locks {
+            item.add_protection_lock(lock);
+        }
+
+        Self {
+            item,
+            content_uri: dto.content_uri,
+            quality_score: dto.quality_score,
+            luma_stats: dto.luma_stats,
+            flat_ui_ratio: dto.flat_ui_ratio,
+            meme_assessment: MemeAssessment {
+                media_id: MediaId::new(dto.meme_assessment.media_id),
+                meme_score: dto.meme_assessment.meme_score,
+                face_confidence: dto.meme_assessment.face_confidence,
+                face_shield_triggered: dto.meme_assessment.face_shield_triggered,
+                signals: dto.meme_assessment.signals,
+                recommended_disposition: dto.meme_assessment.recommended_disposition,
+            },
+            exact_hash_computed: dto.exact_hash_computed,
+        }
+    }
+}
+
 /// Output payload inside `FfiResponse<IngestChunkData>` (`REQ-AND-006`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IngestChunkData {
-    pub records: Vec<IngestedRecord>,
+    pub records: Vec<IngestedRecordDto>,
     pub warnings: Vec<ScanWarning>,
 }
+
+/// Alias for [`IngestChunkData`] (`REQ-AND-006`).
+pub type IngestChunkResponse = IngestChunkData;
 
 /// Input payload for [`finalize_plan_json`] (`REQ-AND-006`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FinalizePlanRequest {
     #[serde(default)]
-    pub records: Vec<IngestedRecord>,
+    pub records: Vec<IngestedRecordDto>,
     #[serde(default)]
     pub warnings: Vec<ScanWarning>,
     #[serde(default)]
@@ -682,14 +870,14 @@ pub fn ingest_chunk_json(request_json: &str) -> String {
 
         let out = ingest_entries_chunk(&scan_inputs, &config, fallback_detector);
         Ok(IngestChunkData {
-            records: out.records,
+            records: out.records.into_iter().map(IngestedRecordDto::from).collect(),
             warnings: out.warnings,
         })
     })
 }
 
 /// Finalizes an `ActionPlan` and [`ScanResponseDto`] from combined cached + freshly-ingested
-/// [`IngestedRecord`]s inside `FfiResponse<ScanGalleryData>` (`REQ-AND-006`).
+/// [`IngestedRecordDto`]s inside `FfiResponse<ScanGalleryData>` (`REQ-AND-006`).
 pub fn finalize_plan_json(request_json: &str) -> String {
     execute_in_ffi_envelope(|| {
         let req: FinalizePlanRequest = serde_json::from_str(request_json)
@@ -714,8 +902,11 @@ pub fn finalize_plan_json(request_json: &str) -> String {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("android-run-{now_epoch_secs}"));
 
+        let core_records: Vec<IngestedRecord> =
+            req.records.into_iter().map(IngestedRecord::from).collect();
+
         let scan_res =
-            finalize_ingested_records(&req.records, req.warnings, &config, now_epoch_secs, &run_id)
+            finalize_ingested_records(&core_records, req.warnings, &config, now_epoch_secs, &run_id)
                 .map_err(|e| e.to_string())?;
 
         Ok(build_scan_gallery_data(scan_res))

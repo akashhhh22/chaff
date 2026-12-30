@@ -16,6 +16,9 @@ class IngestCacheStore(private val cacheFile: File) {
             return emptyMap()
         }
         val root = JSONObject(cacheFile.readText(Charsets.UTF_8))
+        if (root.optInt("schema_version", -1) != CURRENT_SCHEMA_VERSION) {
+            return emptyMap()
+        }
         val arr = root.optJSONArray("entries") ?: return emptyMap()
         val out = LinkedHashMap<IngestCacheKey, CachedIngestEntry>(arr.length())
 
@@ -64,7 +67,7 @@ class IngestCacheStore(private val cacheFile: File) {
         }
 
         val payload = JSONObject()
-            .put("version", 1)
+            .put("schema_version", CURRENT_SCHEMA_VERSION)
             .put("entries", arr)
             .toString()
 
@@ -80,5 +83,9 @@ class IngestCacheStore(private val cacheFile: File) {
                 tmpFile.delete()
             }
         }
+    }
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 2
     }
 }

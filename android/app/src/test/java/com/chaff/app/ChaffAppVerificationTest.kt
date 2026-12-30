@@ -226,7 +226,7 @@ class ChaffAppVerificationTest {
     @Test
     fun req_diet_shrink_request_and_response_roundtrip() {
         val candidate = ActionCandidate(
-            mediaId = 5L,
+            mediaId = "5",
             path = "/storage/emulated/0/DCIM/Camera/IMG_BIG.jpg",
             contentUri = "content://media/external/images/media/5",
             bucket = SmartBucket.GHOST_DIET,
@@ -448,5 +448,146 @@ class ChaffAppVerificationTest {
         assertEquals(false, finReq.getBoolean("face_shield_enabled"))
         assertEquals(720L, finReq.getLong("screenshot_ttl_hours"))
         assertEquals(1, finReq.getJSONArray("records").length())
+    }
+
+    @Test
+    fun req_and_006_org_json_preserves_u64_max_strings_and_discards_v1_float_corrupted_cache() {
+        val tempDir = Files.createTempDirectory("chaff_u64_cache_test").toFile()
+        try {
+            val cacheFile = File(tempDir, "chaff_ingest_cache.json")
+            val store = IngestCacheStore(cacheFile)
+
+            // 1. Legacy v1 cache containing float-corrupted `1.0718489977818155E19` MUST be discarded!
+            cacheFile.writeText(
+                """
+                {
+                  "version": 1,
+                  "entries": [
+                    {
+                      "path": "/storage/emulated/0/DCIM/Camera/IMG_LEGACY.jpg",
+                      "size_bytes": 512000,
+                      "modified_epoch_secs": 1798500000,
+                      "exact_hash_computed": false,
+                      "record": {
+                        "item": { "id": 1.0718489977818155E19 }
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            )
+            assertTrue(
+                "Legacy v1 cache without schema_version=2 must be discarded cleanly",
+                store.load().isEmpty(),
+            )
+
+            // 2. Round-trip u64::MAX ("18446744073709551615") and Galaxy A55 ("10718489977818155123")
+            // through org.json -> IngestCacheStore v2 -> FinalizePlanRequest with zero float conversion!
+            val u64MaxStr = "18446744073709551615"
+            val a55IdStr = "10718489977818155123"
+            val entry = GalleryInputEntry(
+                path = "/storage/emulated/0/WhatsApp Images/IMG-WA7777.jpg",
+                contentUri = "content://media/external/images/media/7777",
+                sizeBytes = 640_000L,
+                modifiedEpochSecs = 1_798_900_000L,
+            )
+            val chunkRespWithMaxU64 = """
+                {
+                  "ok": true,
+                  "data": {
+                    "records": [
+                      {
+                        "item": {
+                          "id": "$u64MaxStr",
+                          "path": "${entry.path}",
+                          "byte_size": 640000,
+                          "modified_at_unix_secs": 1798900000,
+                          "perceptual_hash": {
+                            "dhash": "$u64MaxStr",
+                            "phash": "$a55IdStr"
+                          }
+                        },
+                        "content_uri": "${entry.contentUri}",
+                        "meme_assessment": {
+                          "media_id": "$u64MaxStr"
+                        },
+                        "exact_hash_computed": false
+                      }
+                    ],
+                    "warnings": []
+                  }
+                }
+            """.trimIndent()
+
+            val parsed = ChaffContract
+                .parseIngestChunkResponseJson(chunkRespWithMaxU64, mapOf(entry.path to entry))
+                .getOrThrow()
+            store.save(parsed.records)
+
+            val rawSavedCache = cacheFile.readText()
+            assertEquals(2, JSONObject(rawSavedCache).getInt("schema_version"))
+
+            val reloaded = store.load()
+            assertEquals(1, reloaded.size)
+            val reloadedRecord = reloaded.values.first().recordJson
+
+            val finJson = ChaffContract.buildFinalizePlanRequestJson(
+                orderedRecords = listOf(reloadedRecord),
+                warnings = emptyList(),
+                options = ScanOptions(),
+                nowEpochSecs = 1_798_905_000L,
+            )
+            assertFalse(
+                "org.json must never emit scientific-notation floats for u64 strings: $finJson",
+                finJson.contains("e+", ignoreCase = true) || finJson.contains("1.84467", ignoreCase = true),
+            )
+            assertTrue(finJson.contains("\"$u64MaxStr\""))
+            assertTrue(finJson.contains("\"$a55IdStr\""))
+
+            val recOut = JSONObject(finJson).getJSONArray("records").getJSONObject(0)
+            assertEquals(u64MaxStr, recOut.getJSONObject("item").getString("id"))
+            assertEquals(
+                u64MaxStr,
+                recOut.getJSONObject("item").getJSONObject("perceptual_hash").getString("dhash"),
+            )
+            assertEquals(
+                a55IdStr,
+                recOut.getJSONObject("item").getJSONObject("perceptual_hash").getString("phash"),
+            )
+            assertEquals(u64MaxStr, recOut.getJSONObject("meme_assessment").getString("media_id"))
+
+            // 3. Also verify ScanResponseDto action media_id > i64::MAX parses losslessly as String
+            val scanRespWithMaxU64 = """
+                {
+                  "ok": true,
+                  "data": {
+                    "run_id": "a55-u64",
+                    "trash_uris": ["${entry.contentUri}"],
+                    "diet_paths": [],
+                    "actions": [
+                      {
+                        "media_id": "$u64MaxStr",
+                        "path": "${entry.path}",
+                        "content_uri": "${entry.contentUri}",
+                        "action_kind": "AutoTrash",
+                        "clutter_kind": "Meme",
+                        "reason": "Meme candidate",
+                        "confidence": 85,
+                        "meme_score": 85,
+                        "protection_locks": [],
+                        "reclaimable_bytes": 640000
+                      }
+                    ],
+                    "items": [],
+                    "report": { "scanned_files": 1, "total_reclaimable_bytes": 640000 },
+                    "warnings": []
+                  }
+                }
+            """.trimIndent()
+            val summary = ChaffContract.parseScanResponseJson(scanRespWithMaxU64).getOrThrow()
+            assertEquals(u64MaxStr, summary.byBucket.getValue(SmartBucket.MEMES).single().mediaId)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

@@ -773,3 +773,155 @@ fn req_and_006_cached_records_dynamically_adapt_to_updated_options_and_error_env
     assert_eq!(data_7d.report.expired_screenshots, 0);
     assert_eq!(data_7d.report.face_shielded_items, 0);
 }
+
+/// Simulates Android `org.json.JSONObject`'s lack of unsigned 64-bit integer support:
+/// any unquoted JSON integer exceeding `i64::MAX` (`9_223_372_036_854_775_807`) is silently
+/// parsed by `org.json.JSONTokener` into IEEE-754 `Double`, losing the bottom 11 bits.
+fn simulate_android_org_json_roundtrip(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Number(n) => {
+            if n.as_i64().is_some() {
+                serde_json::Value::Number(n.clone())
+            } else if let Some(u) = n.as_u64() {
+                // Coerce u64 > i64::MAX into f64 (reproducing `1.0718489977818155e+19`)
+                serde_json::Value::Number(serde_json::Number::from_f64(u as f64).unwrap())
+            } else {
+                serde_json::Value::Number(n.clone())
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(simulate_android_org_json_roundtrip).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), simulate_android_org_json_roundtrip(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// REQ-AND-006 Regression (Samsung Galaxy A55 live bug):
+/// All 64-bit unsigned IDs and perceptual hashes (`id`, `media_id`, `dhash`, `phash`) MUST
+/// cross JNI JSON as lossless decimal strings so values > `i64::MAX` (`10_718_489_977_818_155_123`
+/// and `u64::MAX`) survive Android `org.json.JSONObject` round-trips with zero float coercion
+/// or precision loss.
+#[test]
+fn req_and_006_u64_ids_and_perceptual_hashes_serialize_as_lossless_strings_across_org_json() {
+    const A55_LARGE_ID: u64 = 10_718_489_977_818_155_123;
+    const MAX_U64_ID: u64 = u64::MAX;
+
+    let sandbox = FfiSandbox::new("and006_u64_str");
+    let now_secs = 1_800_300_000u64;
+    let meme_bytes = synth_meme_png(520, 520);
+    let meme_path = sandbox.write_with_mtime(
+        "WhatsApp Images/IMG-20261230-WA0777.png",
+        &meme_bytes,
+        now_secs - 600,
+    );
+    let portrait_bytes = synth_skin_portrait_png(460, 580);
+    let portrait_path = sandbox.write_with_mtime(
+        "WhatsApp Images/IMG-20261230-WA0778.png",
+        &portrait_bytes,
+        now_secs - 500,
+    );
+
+    let chunk_req = IngestChunkRequest {
+        entries: vec![
+            AndroidMediaEntry {
+                path: meme_path.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/801".to_owned(),
+                size_bytes: Some(meme_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 600),
+                needs_exact_hash: Some(false),
+            },
+            AndroidMediaEntry {
+                path: portrait_path.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/802".to_owned(),
+                size_bytes: Some(portrait_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 500),
+                needs_exact_hash: Some(false),
+            },
+        ],
+        ..IngestChunkRequest::default()
+    };
+
+    let raw_chunk_json = ingest_chunk_json(&serde_json::to_string(&chunk_req).unwrap());
+    let mut chunk_val: serde_json::Value = serde_json::from_str(&raw_chunk_json).unwrap();
+    assert_eq!(chunk_val["ok"], serde_json::Value::Bool(true));
+
+    // 1. Every `id`, `media_id`, `dhash`, and `phash` emitted by `ingest_chunk_json` MUST be a JSON String!
+    let records_arr = chunk_val["data"]["records"].as_array_mut().unwrap();
+    assert_eq!(records_arr.len(), 2);
+    for rec in records_arr.iter() {
+        assert!(
+            rec["item"]["id"].is_string(),
+            "MediaItem.id must be serialized as a JSON string, got: {}",
+            rec["item"]["id"]
+        );
+        assert!(
+            rec["item"]["perceptual_hash"]["dhash"].is_string(),
+            "PerceptualHash.dhash must be serialized as a JSON string, got: {}",
+            rec["item"]["perceptual_hash"]["dhash"]
+        );
+        assert!(
+            rec["item"]["perceptual_hash"]["phash"].is_string(),
+            "PerceptualHash.phash must be serialized as a JSON string, got: {}",
+            rec["item"]["perceptual_hash"]["phash"]
+        );
+        assert!(
+            rec["meme_assessment"]["media_id"].is_string(),
+            "MemeAssessment.media_id must be serialized as a JSON string, got: {}",
+            rec["meme_assessment"]["media_id"]
+        );
+    }
+
+    // 2. Inject exact Galaxy A55 > i64::MAX value and u64::MAX, then pass through simulated Android org.json!
+    let a55_str = A55_LARGE_ID.to_string();
+    let max_str = MAX_U64_ID.to_string();
+
+    records_arr[0]["item"]["id"] = serde_json::Value::String(a55_str.clone());
+    records_arr[0]["meme_assessment"]["media_id"] = serde_json::Value::String(a55_str.clone());
+    records_arr[0]["item"]["perceptual_hash"]["dhash"] = serde_json::Value::String(max_str.clone());
+    records_arr[0]["item"]["perceptual_hash"]["phash"] = serde_json::Value::String(a55_str.clone());
+
+    records_arr[1]["item"]["id"] = serde_json::Value::String(max_str.clone());
+    records_arr[1]["meme_assessment"]["media_id"] = serde_json::Value::String(max_str.clone());
+    records_arr[1]["item"]["perceptual_hash"]["dhash"] = serde_json::Value::String(a55_str.clone());
+    records_arr[1]["item"]["perceptual_hash"]["phash"] = serde_json::Value::String(max_str.clone());
+
+    let org_json_records = simulate_android_org_json_roundtrip(&chunk_val["data"]["records"]);
+    let fin_payload = serde_json::json!({
+        "records": org_json_records,
+        "warnings": [],
+        "now_epoch_secs": now_secs,
+        "run_id": "a55-u64-regression"
+    });
+
+    let raw_fin_json = finalize_plan_json(&fin_payload.to_string());
+
+    // Confirm raw finalize JSON never contains unquoted large integers (> i64::MAX)
+    assert!(
+        !raw_fin_json.contains(&format!(":{a55_str}"))
+            && !raw_fin_json.contains(&format!(": {a55_str}"))
+            && !raw_fin_json.contains(&format!(":{max_str}"))
+            && !raw_fin_json.contains(&format!(": {max_str}")),
+        "raw response JSON must never emit unquoted 64-bit IDs: {raw_fin_json}"
+    );
+    assert!(raw_fin_json.contains(&format!("\"{a55_str}\"")));
+    assert!(raw_fin_json.contains(&format!("\"{max_str}\"")));
+
+    // Pass response JSON through simulated Android org.json and deserialize back to verify 0-bit loss!
+    let fin_val: serde_json::Value = serde_json::from_str(&raw_fin_json).unwrap();
+    let fin_after_org_json = simulate_android_org_json_roundtrip(&fin_val);
+    let fin_resp: FfiResponse<ScanResponseDto> =
+        serde_json::from_value(fin_after_org_json).unwrap();
+    assert!(fin_resp.ok, "finalize failed: {:?}", fin_resp.error);
+    let data = fin_resp.data.unwrap();
+
+    // Exact bit-for-bit preservation of bottom bits (`...155123` and `u64::MAX`)!
+    assert_eq!(data.actions.len(), 1);
+    assert_eq!(data.actions[0].media_id, A55_LARGE_ID);
+    assert!(data.items.iter().any(|i| i.media_id == A55_LARGE_ID));
+    assert!(data.items.iter().any(|i| i.media_id == MAX_U64_ID));
+}

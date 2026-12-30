@@ -58,7 +58,7 @@ data class ScanOptions(
 )
 
 data class ActionCandidate(
-    val mediaId: Long,
+    val mediaId: String,
     val path: String,
     val contentUri: String,
     val bucket: SmartBucket,
@@ -227,7 +227,7 @@ object ChaffContract {
 
             grouped.getValue(bucket).add(
                 ActionCandidate(
-                    mediaId = act.optLong("media_id", i.toLong()),
+                    mediaId = act.optString("media_id", i.toString()),
                     path = act.optString("path", ""),
                     contentUri = uri,
                     bucket = bucket,
