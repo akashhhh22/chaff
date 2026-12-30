@@ -11,6 +11,7 @@ pub mod hash;
 pub mod meme;
 pub mod model;
 pub mod quality;
+pub mod scanner;
 pub mod screenshot;
 
 pub use bktree::{BkMatch, BkTree};
@@ -25,9 +26,7 @@ pub use diet::{
     sibling_temp_path,
 };
 pub use error::ChaffError;
-pub use executor::{
-    LocalFsExecutor, MediaActionExecutor, UndoReport, execute_plan, undo_run,
-};
+pub use executor::{LocalFsExecutor, MediaActionExecutor, UndoReport, execute_plan, undo_run};
 pub use exif::{parse_camera_exif_from_bytes, parse_camera_exif_from_reader};
 pub use hash::{
     GrayPreview, center_crop_laplacian_variance, compute_dhash, compute_perceptual_hash,
@@ -44,10 +43,11 @@ pub use model::{
     ProtectionLock, UndoEntry, UndoManifest,
 };
 pub use quality::{LumaStats, classify_quality_defect, compute_luma_stats, sweep_quality_defects};
+pub use scanner::{ScanReport, ScanResult, ScanWarning, discover_media_files, scan_and_plan};
 pub use screenshot::{
     compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot,
     sweep_expired_screenshots,
 };
 
-/// Workspace stub marker preserved for `chaff-cli` prior to CLI milestone.
+/// Workspace version marker.
 pub const WORKSPACE_READY: bool = true;

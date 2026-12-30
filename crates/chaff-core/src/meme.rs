@@ -483,6 +483,30 @@ pub fn evaluate_meme(
     }
 }
 
+/// Applies the `+15` repeated-forward boost post-clustering without re-decoding the image (`REQ-ARCH-003`, `REQ-MEME-001`).
+pub(crate) fn apply_repeated_forward_boost(
+    assessment: &mut MemeAssessment,
+    item: &MediaItem,
+    repeated_forward_count: usize,
+    config: &ChaffConfig,
+) {
+    if repeated_forward_count > 1 && !assessment.signals.contains(&MemeSignal::RepeatedForwardBoost)
+    {
+        assessment.signals.push(MemeSignal::RepeatedForwardBoost);
+        let boosted = assessment.meme_score.get().saturating_add(15);
+        assessment.meme_score = ConfidenceScore::clamped(boosted);
+    }
+
+    assessment.recommended_disposition =
+        if item.is_protected() || assessment.meme_score < config.effective_meme_threshold() {
+            Disposition::Keep
+        } else if config.meme_auto_purge {
+            Disposition::AutoPurge
+        } else {
+            Disposition::AutoTrash
+        };
+}
+
 /// Records a single [`MemeAssessment`] into `plan`, honoring `config.meme_auto_purge` (`AutoPurge` vs.
 /// `AutoTrash` default) while enforcing all [`ProtectionLock`] invariants (`REQ-MEME-002..003`).
 pub fn record_meme_assessment(

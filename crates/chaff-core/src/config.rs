@@ -63,6 +63,10 @@ pub struct ChaffConfig {
     pub ghost_diet_jpeg_quality: u8,
     /// Minimum size-reduction percentage required to commit Ghost Diet (`REQ-DIET-002`, `25%`).
     pub ghost_diet_min_savings_pct: u8,
+    /// Enables Ghost Diet keeper compaction during `scan_and_plan` (`REQ-DIET-001`, `--diet`).
+    pub enable_ghost_diet: bool,
+    /// Restricts planning exclusively to unlocked memes while preserving Face Shield locks (`--memes-only`).
+    pub memes_only: bool,
     /// Default execution mode when running cleanup (`REQ-DEL-001..003`).
     pub default_execution_mode: ExecutionMode,
 }
@@ -140,6 +144,8 @@ impl Default for ChaffConfig {
             ghost_diet_max_edge: Some(2560),
             ghost_diet_jpeg_quality: 80,
             ghost_diet_min_savings_pct: 25,
+            enable_ghost_diet: false,
+            memes_only: false,
             default_execution_mode: ExecutionMode::StageToTrash,
         }
     }
