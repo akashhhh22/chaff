@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized wheat grain / filter mark in warm harvest gold -->
+    <path
+        android:fillColor="#E9C46A"
+        android:pathData="M54,24 C61,32 61,44 54,52 C47,44 47,32 54,24 Z" />
+    <path
+        android:fillColor="#E9C46A"
+        android:pathData="M51,46 C40,44 33,51 35,62 C46,64 53,57 51,46 Z" />
+    <path
+        android:fillColor="#E9C46A"
+        android:pathData="M57,46 C68,44 75,51 73,62 C62,64 55,57 57,46 Z" />
+    <path
+        android:fillColor="#A7D7B8"
+        android:pathData="M52,55h4v29h-4z" />
+</vector>
