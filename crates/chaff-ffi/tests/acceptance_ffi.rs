@@ -8,9 +8,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use chaff_core::{ActionKind, ClutterKind, ProtectionLock, hash_bytes_blake3};
 use chaff_ffi::{
-    AndroidMediaEntry, FfiResponse, ScanGalleryData, ScanRequest, ShrinkImagesData,
-    ShrinkImagesRequest, ShrinkTargetInput, VersionData, chaff_version_json,
-    execute_in_ffi_envelope, scan_gallery_json, shrink_images_json,
+    AndroidMediaEntry, FfiResponse, FinalizePlanRequest, IngestChunkData, IngestChunkRequest,
+    ScanGalleryData, ScanRequest, ScanResponseDto, ShrinkImagesData, ShrinkImagesRequest,
+    ShrinkTargetInput, VersionData, chaff_version_json, execute_in_ffi_envelope,
+    finalize_plan_json, ingest_chunk_json, scan_gallery_json, shrink_images_json,
 };
 
 static FFI_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -275,24 +276,28 @@ fn req_and_004_mediastore_batch_scan_maps_content_uris_and_honors_face_scores_wi
                 content_uri: meme_uri.clone(),
                 size_bytes: Some(meme_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 500),
+                needs_exact_hash: None,
             },
             AndroidMediaEntry {
                 path: mono_family_path.to_string_lossy().into_owned(),
                 content_uri: mono_family_uri.clone(),
                 size_bytes: Some(mono_family_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 400),
+                needs_exact_hash: None,
             },
             AndroidMediaEntry {
                 path: heuristic_family_path.to_string_lossy().into_owned(),
                 content_uri: heuristic_family_uri.clone(),
                 size_bytes: Some(portrait_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 300),
+                needs_exact_hash: None,
             },
             AndroidMediaEntry {
                 path: expired_screen_path.to_string_lossy().into_owned(),
                 content_uri: expired_screen_uri.clone(),
                 size_bytes: Some(screen_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 36 * 3_600),
+                needs_exact_hash: None,
             },
         ],
         roots: Vec::new(),
@@ -466,4 +471,305 @@ fn edge_scan_gallery_json_supports_directory_roots_and_empty_gallery() {
         serde_json::from_str(&scan_gallery_json("{}")).unwrap();
     assert!(empty_resp.ok);
     assert_eq!(empty_resp.data.unwrap().report.scanned_files, 0);
+}
+
+/// REQ-AND-006: Chunked `ingest_chunk_json` (with `needs_exact_hash` size-multiplicity gating)
+/// followed by `finalize_plan_json` produces the exact same `ScanResponseDto` / `ActionPlan`
+/// as single-shot `scan_gallery_json`.
+#[test]
+fn req_and_006_chunked_ingest_and_finalize_matches_single_shot_scan_plan() {
+    let sandbox = FfiSandbox::new("and006_equiv");
+    let now_secs = 1_800_100_000u64;
+
+    // 1. Camera original + exact WhatsApp duplicate (identical byte size -> needs_exact_hash = true)
+    let cam_landscape = encode_stored_png(320, 240, |x, y| {
+        [
+            ((x * 3 + y) % 210 + 25) as u8,
+            ((x + y * 5) % 190 + 35) as u8,
+            ((x ^ y) % 180 + 40) as u8,
+        ]
+    });
+    let cam_path = sandbox.write_with_mtime("DCIM/Camera/IMG_0001.png", &cam_landscape, now_secs - 9_000);
+    let wa_exact_path = sandbox.write_with_mtime(
+        "WhatsApp Images/IMG-20261230-WA0010.png",
+        &cam_landscape,
+        now_secs - 8_000,
+    );
+
+    // 2. Unlocked WhatsApp meme (unique size -> needs_exact_hash = false)
+    let meme_bytes = synth_meme_png(540, 540);
+    let meme_path = sandbox.write_with_mtime(
+        "WhatsApp Images/IMG-20261230-WA0011.png",
+        &meme_bytes,
+        now_secs - 5_000,
+    );
+
+    // 3. Heuristic face-shielded WhatsApp family portrait (unique size -> needs_exact_hash = false)
+    let portrait_bytes = synth_skin_portrait_png(440, 560);
+    let portrait_path = sandbox.write_with_mtime(
+        "WhatsApp Images/IMG-20261230-WA0012.png",
+        &portrait_bytes,
+        now_secs - 4_000,
+    );
+
+    // 4. Pitch-black pocket shot (unique size -> needs_exact_hash = false)
+    let pocket_bytes = encode_stored_png(300, 220, |x, y| {
+        let v = 2 + (((x * 17 + y * 31) % 6) as u8);
+        [v, v, v]
+    });
+    let pocket_path = sandbox.write_with_mtime("DCIM/Camera/IMG_DARK.png", &pocket_bytes, now_secs - 3_000);
+
+    // 5. Expired screenshot (unique size -> needs_exact_hash = false)
+    let screen_bytes = encode_stored_png(360, 800, |_, y| {
+        if y < 60 { [30, 40, 52] } else { [245, 246, 248] }
+    });
+    let screen_path = sandbox.write_with_mtime(
+        "Screenshots/Screenshot_old.png",
+        &screen_bytes,
+        now_secs - 48 * 3_600,
+    );
+
+    // 6. Oversized Ghost Diet keeper (unique size >= diet_min_bytes -> needs_exact_hash = false)
+    let bloated_bytes = encode_stored_png(420, 320, |x, y| {
+        [
+            ((x * 7) % 200 + 30) as u8,
+            ((y * 11) % 180 + 40) as u8,
+            (((x + y) * 3) % 170 + 50) as u8,
+        ]
+    });
+    let bloated_path = sandbox.write_with_mtime("Pictures/keeper_large.png", &bloated_bytes, now_secs - 2_000);
+
+    // 7. Corrupt unreadable image -> recorded in warnings without aborting chunk
+    let corrupt_bytes = b"CORRUPT_NOT_AN_IMAGE_PAYLOAD";
+    let corrupt_path = sandbox.write_with_mtime("Downloads/corrupt.jpg", corrupt_bytes, now_secs - 1_000);
+
+    let base_entries = vec![
+        AndroidMediaEntry {
+            path: cam_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/601".to_owned(),
+            size_bytes: Some(cam_landscape.len() as u64),
+            modified_epoch_secs: Some(now_secs - 9_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: wa_exact_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/602".to_owned(),
+            size_bytes: Some(cam_landscape.len() as u64),
+            modified_epoch_secs: Some(now_secs - 8_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: meme_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/603".to_owned(),
+            size_bytes: Some(meme_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 5_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: portrait_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/604".to_owned(),
+            size_bytes: Some(portrait_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 4_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: pocket_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/605".to_owned(),
+            size_bytes: Some(pocket_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 3_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: screen_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/606".to_owned(),
+            size_bytes: Some(screen_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 48 * 3_600),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: bloated_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/607".to_owned(),
+            size_bytes: Some(bloated_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 2_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: corrupt_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/608".to_owned(),
+            size_bytes: Some(corrupt_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 1_000),
+            needs_exact_hash: None,
+        },
+    ];
+
+    // A. Single-shot reference scan
+    let single_req = ScanRequest {
+        entries: base_entries.clone(),
+        now_epoch_secs: Some(now_secs),
+        run_id: Some("equiv-run-006".to_owned()),
+        enable_ghost_diet: Some(true),
+        diet_min_bytes: Some(100_000),
+        ..ScanRequest::default()
+    };
+    let single_resp: FfiResponse<ScanResponseDto> =
+        serde_json::from_str(&scan_gallery_json(&serde_json::to_string(&single_req).unwrap()))
+            .unwrap();
+    assert!(single_resp.ok, "single-shot error: {:?}", single_resp.error);
+    let single_data = single_resp.data.unwrap();
+
+    // B. Chunked ingestion (batch size = 3) with `needs_exact_hash` true ONLY when size_bytes repeats
+    let mut size_counts: HashMap<u64, usize> = HashMap::new();
+    for entry in &base_entries {
+        if let Some(sz) = entry.size_bytes {
+            *size_counts.entry(sz).or_insert(0) += 1;
+        }
+    }
+
+    let chunk_entries: Vec<AndroidMediaEntry> = base_entries
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            let repeated_size = e
+                .size_bytes
+                .is_some_and(|sz| size_counts.get(&sz).copied().unwrap_or(0) > 1);
+            e.needs_exact_hash = Some(repeated_size);
+            e
+        })
+        .collect();
+
+    let mut all_records = Vec::new();
+    let mut all_warnings = Vec::new();
+    for chunk in chunk_entries.chunks(3) {
+        let chunk_req = IngestChunkRequest {
+            entries: chunk.to_vec(),
+            ..IngestChunkRequest::default()
+        };
+        let raw_chunk = ingest_chunk_json(&serde_json::to_string(&chunk_req).unwrap());
+        let parsed_chunk: FfiResponse<IngestChunkData> = serde_json::from_str(&raw_chunk).unwrap();
+        assert!(parsed_chunk.ok, "chunk ingest error: {:?}", parsed_chunk.error);
+        let cdata = parsed_chunk.data.unwrap();
+        all_records.extend(cdata.records);
+        all_warnings.extend(cdata.warnings);
+    }
+
+    assert_eq!(all_records.len(), 7);
+    assert_eq!(all_warnings.len(), 1);
+    // Only the 2 exact-size-matching files computed full-file BLAKE3; the other 5 skipped full-file hashing!
+    assert_eq!(
+        all_records.iter().filter(|r| r.exact_hash_computed).count(),
+        2
+    );
+    assert_eq!(
+        all_records.iter().filter(|r| !r.exact_hash_computed).count(),
+        5
+    );
+
+    // C. Finalize plan over all ingested records
+    let fin_req = FinalizePlanRequest {
+        records: all_records,
+        warnings: all_warnings,
+        now_epoch_secs: Some(now_secs),
+        run_id: Some("equiv-run-006".to_owned()),
+        enable_ghost_diet: Some(true),
+        diet_min_bytes: Some(100_000),
+        ..FinalizePlanRequest::default()
+    };
+    let raw_fin = finalize_plan_json(&serde_json::to_string(&fin_req).unwrap());
+    let fin_resp: FfiResponse<ScanResponseDto> = serde_json::from_str(&raw_fin).unwrap();
+    assert!(fin_resp.ok, "finalize error: {:?}", fin_resp.error);
+    let fin_data = fin_resp.data.unwrap();
+
+    // Exact 1-to-1 equivalence between single-shot and chunked ingest -> finalize!
+    assert_eq!(fin_data.run_id, single_data.run_id);
+    assert_eq!(fin_data.trash_uris, single_data.trash_uris);
+    assert_eq!(fin_data.diet_paths, single_data.diet_paths);
+    assert_eq!(fin_data.actions, single_data.actions);
+    assert_eq!(fin_data.report, single_data.report);
+    assert_eq!(fin_data.warnings, single_data.warnings);
+    assert_eq!(fin_data.items, single_data.items);
+}
+
+/// REQ-AND-006: Cached `IngestedRecord`s dynamically honor changed options (`face_shield_enabled`,
+/// `screenshot_ttl_hours`, `meme_threshold`) during `finalize_plan_json`, and malformed payloads
+/// return panic-safe `{ "ok": false }` envelopes.
+#[test]
+fn req_and_006_cached_records_dynamically_adapt_to_updated_options_and_error_envelopes() {
+    let bad_chunk: FfiResponse<IngestChunkData> =
+        serde_json::from_str(&ingest_chunk_json("{broken-json")).unwrap();
+    assert!(!bad_chunk.ok);
+
+    let bad_fin: FfiResponse<ScanResponseDto> =
+        serde_json::from_str(&finalize_plan_json("{broken-json")).unwrap();
+    assert!(!bad_fin.ok);
+
+    let sandbox = FfiSandbox::new("and006_cache_opts");
+    let now_secs = 1_800_200_000u64;
+    let portrait_bytes = synth_skin_portrait_png(480, 600);
+    let portrait_path = sandbox.write_with_mtime(
+        "WhatsApp Images/IMG-20261230-WA0055.png",
+        &portrait_bytes,
+        now_secs - 48 * 3_600,
+    );
+    let screen_bytes = encode_stored_png(360, 800, |_, _| [246, 247, 249]);
+    let screen_path = sandbox.write_with_mtime(
+        "Screenshots/Screenshot_2d_old.png",
+        &screen_bytes,
+        now_secs - 48 * 3_600,
+    );
+
+    let chunk_req = IngestChunkRequest {
+        entries: vec![
+            AndroidMediaEntry {
+                path: portrait_path.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/701".to_owned(),
+                size_bytes: Some(portrait_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 48 * 3_600),
+                needs_exact_hash: Some(false),
+            },
+            AndroidMediaEntry {
+                path: screen_path.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/702".to_owned(),
+                size_bytes: Some(screen_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 48 * 3_600),
+                needs_exact_hash: Some(false),
+            },
+        ],
+        ..IngestChunkRequest::default()
+    };
+    let ingested: FfiResponse<IngestChunkData> =
+        serde_json::from_str(&ingest_chunk_json(&serde_json::to_string(&chunk_req).unwrap()))
+            .unwrap();
+    let cached_records = ingested.data.unwrap().records;
+
+    // 1. With 24h TTL + Face Shield ON: screenshot (48h old) trashed, portrait shielded
+    let fin_24h: FfiResponse<ScanResponseDto> = serde_json::from_str(&finalize_plan_json(
+        &serde_json::to_string(&FinalizePlanRequest {
+            records: cached_records.clone(),
+            now_epoch_secs: Some(now_secs),
+            screenshot_ttl_hours: Some(24),
+            face_shield_enabled: Some(true),
+            ..FinalizePlanRequest::default()
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let data_24h = fin_24h.data.unwrap();
+    assert_eq!(data_24h.report.expired_screenshots, 1);
+    assert_eq!(data_24h.report.face_shielded_items, 1);
+
+    // 2. Re-finalizing SAME cached records with 7-day (168h) TTL + Face Shield OFF: 0 expired screenshots, 0 face-shielded!
+    let fin_7d: FfiResponse<ScanResponseDto> = serde_json::from_str(&finalize_plan_json(
+        &serde_json::to_string(&FinalizePlanRequest {
+            records: cached_records,
+            now_epoch_secs: Some(now_secs),
+            screenshot_ttl_hours: Some(168),
+            face_shield_enabled: Some(false),
+            ..FinalizePlanRequest::default()
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let data_7d = fin_7d.data.unwrap();
+    assert_eq!(data_7d.report.expired_screenshots, 0);
+    assert_eq!(data_7d.report.face_shielded_items, 0);
 }

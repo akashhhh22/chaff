@@ -2,11 +2,13 @@
 //! planner (`REQ-ARCH-001..003`, `REQ-AND-004`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use image::DynamicImage;
+use image::{DynamicImage, ImageReader, Limits};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -17,10 +19,10 @@ use crate::cluster::{
 use crate::config::ChaffConfig;
 use crate::diet::plan_diet_candidates;
 use crate::error::ChaffError;
-use crate::exif::parse_camera_exif_from_bytes;
+use crate::exif::{parse_camera_exif_from_bytes, parse_camera_exif_from_reader};
 use crate::hash::{compute_perceptual_hash, hash_bytes_blake3};
 use crate::meme::{
-    FaceDetector, MemeAssessment, apply_repeated_forward_boost, evaluate_meme,
+    FaceDetector, MemeAssessment, MemeSignal, apply_repeated_forward_boost, evaluate_meme,
     record_meme_assessment,
 };
 use crate::model::{
@@ -31,8 +33,46 @@ use crate::quality::{LumaStats, classify_quality_defect, compute_luma_stats};
 use crate::screenshot::{compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot};
 
 const TRASH_DIR_NAME: &str = ".chaff-trash";
+const MAX_INGEST_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Explicit media entry supplied by platform catalog providers such as Android `MediaStore` (`REQ-AND-004`).
+fn bounded_ingest_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("chaff-ingest-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn safe_image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn unique_size_sentinel_hash(id: MediaId, byte_size: u64, path: &Path) -> [u8; 32] {
+    let path_str = path.to_string_lossy();
+    let mut buf = Vec::with_capacity(36 + path_str.len());
+    buf.extend_from_slice(b"chaff-skip-exact-v1\0");
+    buf.extend_from_slice(&id.get().to_le_bytes());
+    buf.extend_from_slice(&byte_size.to_le_bytes());
+    buf.extend_from_slice(path_str.as_bytes());
+    hash_bytes_blake3(&buf)
+}
+
+const fn default_needs_exact_hash() -> bool {
+    true
+}
+
+/// Explicit media entry supplied by platform catalog providers such as Android `MediaStore` (`REQ-AND-004`, `REQ-AND-006`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanEntryInput {
     pub path: PathBuf,
@@ -40,6 +80,8 @@ pub struct ScanEntryInput {
     pub size_bytes: Option<u64>,
     pub modified_epoch_secs: Option<u64>,
     pub precomputed_face_score: Option<ConfidenceScore>,
+    #[serde(default = "default_needs_exact_hash")]
+    pub needs_exact_hash: bool,
 }
 
 /// Non-fatal warning recorded for unreadable or corrupt media files during scanning (`REQ-ARCH-003`).
@@ -80,15 +122,28 @@ pub struct ScanResult {
     pub warnings: Vec<ScanWarning>,
 }
 
-/// Compact scalar summary returned per worker task after dropping the decoded `DynamicImage` (`REQ-ARCH-003`).
-struct IngestedMedia {
-    item: MediaItem,
-    content_uri: Option<String>,
-    quality_score: QualityScore,
-    luma_stats: LumaStats,
-    flat_ui_ratio: f32,
-    meme_assessment: MemeAssessment,
+/// Serializable per-image extracted feature record returned by chunked ingestion and cached
+/// incrementally across repeat scans (`REQ-ARCH-003`, `REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestedRecord {
+    pub item: MediaItem,
+    pub content_uri: Option<String>,
+    pub quality_score: QualityScore,
+    pub luma_stats: LumaStats,
+    pub flat_ui_ratio: f32,
+    pub meme_assessment: MemeAssessment,
+    #[serde(default = "default_needs_exact_hash")]
+    pub exact_hash_computed: bool,
 }
+
+/// Output of ingesting a single batch of media entries (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ChunkIngestResult {
+    pub records: Vec<IngestedRecord>,
+    pub warnings: Vec<ScanWarning>,
+}
+
+type IngestedMedia = IngestedRecord;
 
 struct FixedFaceDetector(ConfidenceScore);
 
@@ -169,8 +224,14 @@ fn ingest_entry(
     };
 
     let meta = fs::metadata(path).map_err(|e| warn(e.to_string()))?;
-    let byte_size = entry.size_bytes.filter(|&s| s > 0).unwrap_or(meta.len());
-    if byte_size == 0 {
+    let disk_len = meta.len();
+    if disk_len > MAX_INGEST_FILE_BYTES {
+        return Err(warn(format!(
+            "file size ({disk_len} bytes) exceeds 128 MiB safety limit"
+        )));
+    }
+    let byte_size = entry.size_bytes.filter(|&s| s > 0).unwrap_or(disk_len);
+    if byte_size == 0 || disk_len == 0 {
         return Err(warn("file is empty (0 bytes)".to_owned()));
     }
 
@@ -181,21 +242,48 @@ fn ingest_entry(
             .map_or(0, |d| d.as_secs())
     });
 
-    let raw_bytes = fs::read(path).map_err(|e| warn(e.to_string()))?;
-    let actual_size = raw_bytes.len() as u64;
-    if actual_size == 0 {
-        return Err(warn("file is empty (0 bytes)".to_owned()));
-    }
-    let effective_size = if entry.size_bytes.is_some() {
-        byte_size
-    } else {
-        actual_size
-    };
-
-    let blake3_hash = hash_bytes_blake3(&raw_bytes);
-    let exif = parse_camera_exif_from_bytes(&raw_bytes);
-    let dyn_img = image::load_from_memory(&raw_bytes).map_err(|e| warn(e.to_string()))?;
-    drop(raw_bytes);
+    let (effective_size, id, blake3_hash, exif, dyn_img, exact_hash_computed) =
+        if entry.needs_exact_hash {
+            let raw_bytes = fs::read(path).map_err(|e| warn(e.to_string()))?;
+            let actual_size = raw_bytes.len() as u64;
+            if actual_size == 0 {
+                return Err(warn("file is empty (0 bytes)".to_owned()));
+            }
+            let eff_size = if entry.size_bytes.is_some() {
+                byte_size
+            } else {
+                actual_size
+            };
+            let item_id = MediaId::from_path_and_size(path, eff_size);
+            let digest = hash_bytes_blake3(&raw_bytes);
+            let parsed_exif = parse_camera_exif_from_bytes(&raw_bytes);
+            let mut reader = ImageReader::new(Cursor::new(&raw_bytes))
+                .with_guessed_format()
+                .map_err(|e| warn(e.to_string()))?;
+            reader.limits(safe_image_limits());
+            let decoded = reader.decode().map_err(|e| warn(e.to_string()))?;
+            drop(raw_bytes);
+            (eff_size, item_id, digest, parsed_exif, decoded, true)
+        } else {
+            let eff_size = if entry.size_bytes.is_some() {
+                byte_size
+            } else {
+                disk_len
+            };
+            let item_id = MediaId::from_path_and_size(path, eff_size);
+            let parsed_exif = File::open(path).ok().and_then(|file| {
+                let mut exif_reader = BufReader::new(file);
+                parse_camera_exif_from_reader(&mut exif_reader)
+            });
+            let decode_file = File::open(path).map_err(|e| warn(e.to_string()))?;
+            let mut reader = ImageReader::new(BufReader::new(decode_file))
+                .with_guessed_format()
+                .map_err(|e| warn(e.to_string()))?;
+            reader.limits(safe_image_limits());
+            let decoded = reader.decode().map_err(|e| warn(e.to_string()))?;
+            let sentinel = unique_size_sentinel_hash(item_id, eff_size, path);
+            (eff_size, item_id, sentinel, parsed_exif, decoded, false)
+        };
 
     let (w, h) = (dyn_img.width(), dyn_img.height());
     if w == 0 || h == 0 {
@@ -211,7 +299,6 @@ fn ingest_entry(
     let flat_ui_ratio = compute_flat_ui_ratio(&dyn_img, config.preview_max_edge)
         .map_err(|e| warn(e.to_string()))?;
 
-    let id = MediaId::from_path_and_size(path, effective_size);
     let origin = FolderOrigin::from_path(path);
     let mut probe_item = MediaItem::new(
         id,
@@ -235,7 +322,7 @@ fn ingest_entry(
     };
 
     // Extract pixel-based meme & face confidence signals now, while deferring ProtectionLock
-    // attachment to Step 3 of planning (after Step 1/2 duplicate & burst judging).
+    // attachment to finalize_ingested_records so cached records adapt to runtime options.
     let meme_assessment = evaluate_meme(&mut probe_item, &dyn_img, 1, config, active_detector);
     let item = MediaItem::new(
         id,
@@ -259,6 +346,7 @@ fn ingest_entry(
         luma_stats,
         flat_ui_ratio,
         meme_assessment,
+        exact_hash_computed,
     })
 }
 
@@ -288,61 +376,113 @@ pub fn scan_and_plan(
             size_bytes: None,
             modified_epoch_secs: None,
             precomputed_face_score: None,
+            needs_exact_hash: true,
         })
         .collect();
 
     scan_entries_and_plan(&entries, config, face_detector, now_epoch_secs, run_id)
 }
 
-/// Streams an explicit slice of [`ScanEntryInput`] items (from Android `MediaStore` or directory
-/// discovery) across `rayon` workers and executes the deterministic 6-stage Chaff planning
-/// pipeline (`REQ-ARCH-003`, `REQ-AND-004`).
-pub fn scan_entries_and_plan(
+/// Ingests a chunk of [`ScanEntryInput`] items using a bounded `rayon` worker pool
+/// (`min(4, available_parallelism)`) and strict `image::Limits` (`REQ-AND-006`).
+pub fn ingest_entries_chunk(
     entries: &[ScanEntryInput],
     config: &ChaffConfig,
     fallback_face_detector: &dyn FaceDetector,
+) -> ChunkIngestResult {
+    let run_batch = || -> Vec<Result<IngestedRecord, ScanWarning>> {
+        entries
+            .par_iter()
+            .map(|entry| ingest_entry(entry, config, fallback_face_detector))
+            .collect()
+    };
+
+    let ingested_results = match bounded_ingest_pool() {
+        Some(pool) => pool.install(run_batch),
+        None => run_batch(),
+    };
+
+    let mut records = Vec::with_capacity(ingested_results.len());
+    let mut warnings = Vec::new();
+    for res in ingested_results {
+        match res {
+            Ok(rec) => records.push(rec),
+            Err(w) => warnings.push(w),
+        }
+    }
+
+    ChunkIngestResult { records, warnings }
+}
+
+/// Runs the deterministic 6-stage Chaff planning pipeline over pre-ingested [`IngestedRecord`]s
+/// (fresh + cached) without re-decoding image files (`REQ-AND-006`).
+pub fn finalize_ingested_records(
+    records: &[IngestedRecord],
+    warnings: Vec<ScanWarning>,
+    config: &ChaffConfig,
     now_epoch_secs: u64,
     run_id: &str,
 ) -> Result<ScanResult, ChaffError> {
-    let ingested_results: Vec<Result<IngestedMedia, ScanWarning>> = entries
-        .par_iter()
-        .map(|entry| ingest_entry(entry, config, fallback_face_detector))
-        .collect();
-
-    let mut items = Vec::with_capacity(ingested_results.len());
+    let mut items = Vec::with_capacity(records.len());
     let mut content_uris = BTreeMap::new();
     let mut quality_by_id = BTreeMap::new();
     let mut luma_by_id = BTreeMap::new();
     let mut flat_ui_by_id = BTreeMap::new();
     let mut meme_by_id = BTreeMap::new();
     let mut forward_counts = BTreeMap::new();
-    let mut warnings = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
-    for res in ingested_results {
-        match res {
-            Ok(mut ing) => {
-                let id = ing.item.id;
-                if !seen_ids.insert(id) {
-                    continue;
-                }
-                if ing.meme_assessment.face_shield_triggered && !is_camera_keeper(&ing.item) {
-                    ing.item
-                        .add_protection_lock(ProtectionLock::FaceShieldProtected);
-                    ing.meme_assessment.recommended_disposition = Disposition::Keep;
-                }
-                if let Some(uri) = ing.content_uri {
-                    content_uris.insert(id, uri);
-                }
-                quality_by_id.insert(id, ing.quality_score);
-                luma_by_id.insert(id, ing.luma_stats);
-                flat_ui_by_id.insert(id, ing.flat_ui_ratio);
-                meme_by_id.insert(id, ing.meme_assessment);
-                forward_counts.insert(id, 1usize);
-                items.push(ing.item);
-            }
-            Err(w) => warnings.push(w),
+    for rec in records {
+        let id = rec.item.id;
+        if !seen_ids.insert(id) {
+            continue;
         }
+
+        // Rebuild a clean MediaItem preserving only explicit UserPinned locks so cached records
+        // dynamically re-evaluate FaceShieldProtected / BurstWinner / CameraOriginalProtected.
+        let mut item = MediaItem::new(
+            rec.item.id,
+            rec.item.path.clone(),
+            rec.item.byte_size,
+            rec.item.modified_at_unix_secs,
+            rec.item.dimensions,
+            rec.item.origin,
+            rec.item.exif.clone(),
+            rec.item.blake3_hash,
+            rec.item.perceptual_hash,
+        );
+        if rec.item.has_protection_lock(ProtectionLock::UserPinned) {
+            item.add_protection_lock(ProtectionLock::UserPinned);
+        }
+
+        let mut assess = rec.meme_assessment.clone();
+        if let Some(pos) = assess
+            .signals
+            .iter()
+            .position(|s| *s == MemeSignal::RepeatedForwardBoost)
+        {
+            assess.signals.remove(pos);
+            assess.meme_score =
+                ConfidenceScore::clamped(assess.meme_score.get().saturating_sub(15));
+        }
+
+        let shield_triggered = config.face_shield_enabled
+            && assess.face_confidence >= config.effective_face_shield_threshold();
+        assess.face_shield_triggered = shield_triggered;
+        if shield_triggered && !is_camera_keeper(&item) {
+            item.add_protection_lock(ProtectionLock::FaceShieldProtected);
+            assess.recommended_disposition = Disposition::Keep;
+        }
+
+        if let Some(ref uri) = rec.content_uri {
+            content_uris.insert(id, uri.clone());
+        }
+        quality_by_id.insert(id, rec.quality_score);
+        luma_by_id.insert(id, rec.luma_stats);
+        flat_ui_by_id.insert(id, rec.flat_ui_ratio);
+        meme_by_id.insert(id, assess);
+        forward_counts.insert(id, 1usize);
+        items.push(item);
     }
 
     let mut exact_probe = items.clone();
@@ -601,6 +741,20 @@ pub fn scan_entries_and_plan(
         plan,
         warnings,
     })
+}
+
+/// Streams an explicit slice of [`ScanEntryInput`] items (from Android `MediaStore` or directory
+/// discovery) across the bounded `rayon` worker pool and executes the deterministic 6-stage Chaff
+/// planning pipeline (`REQ-ARCH-003`, `REQ-AND-004`, `REQ-AND-006`).
+pub fn scan_entries_and_plan(
+    entries: &[ScanEntryInput],
+    config: &ChaffConfig,
+    fallback_face_detector: &dyn FaceDetector,
+    now_epoch_secs: u64,
+    run_id: &str,
+) -> Result<ScanResult, ChaffError> {
+    let chunk = ingest_entries_chunk(entries, config, fallback_face_detector);
+    finalize_ingested_records(&chunk.records, chunk.warnings, config, now_epoch_secs, run_id)
 }
 
 fn build_scan_report(items: &[MediaItem], plan: &ActionPlan, warnings_count: usize) -> ScanReport {

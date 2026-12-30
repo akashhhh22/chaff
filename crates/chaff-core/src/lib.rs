@@ -44,7 +44,8 @@ pub use model::{
 };
 pub use quality::{LumaStats, classify_quality_defect, compute_luma_stats, sweep_quality_defects};
 pub use scanner::{
-    ScanEntryInput, ScanReport, ScanResult, ScanWarning, discover_media_files, scan_and_plan,
+    ChunkIngestResult, IngestedRecord, ScanEntryInput, ScanReport, ScanResult, ScanWarning,
+    discover_media_files, finalize_ingested_records, ingest_entries_chunk, scan_and_plan,
     scan_entries_and_plan,
 };
 pub use screenshot::{

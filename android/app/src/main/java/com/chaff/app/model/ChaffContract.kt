@@ -3,6 +3,7 @@ package com.chaff.app.model
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class SmartBucket(
     val title: String,
@@ -90,6 +91,77 @@ data class ShrinkSummary(
     val skippedCount: Int,
     val totalSavedBytes: Long,
 )
+
+data class IngestCacheKey(
+    val path: String,
+    val sizeBytes: Long,
+    val modifiedEpochSecs: Long,
+)
+
+data class CachedIngestEntry(
+    val key: IngestCacheKey,
+    val exactHashComputed: Boolean,
+    val recordJson: JSONObject,
+)
+
+data class PendingIngestItem(
+    val entry: GalleryInputEntry,
+    val needsExactHash: Boolean,
+)
+
+data class CachePartitionResult(
+    val cachedRecordsByPath: Map<String, CachedIngestEntry>,
+    val toIngest: List<PendingIngestItem>,
+)
+
+data class ParsedChunkOutput(
+    val records: List<CachedIngestEntry>,
+    val warnings: List<JSONObject>,
+)
+
+enum class ScanStage(val label: String) {
+    QUERYING("Querying gallery..."),
+    SCANNING_CHUNKS("Scanning chunks..."),
+    FINALIZING_PLAN("Clustering & building plan..."),
+}
+
+data class ScanProgressState(
+    val stage: ScanStage = ScanStage.QUERYING,
+    val processedPhotos: Int = 0,
+    val totalPhotos: Int = 0,
+    val cachedPhotos: Int = 0,
+    val newPhotosTotal: Int = 0,
+    val newPhotosProcessed: Int = 0,
+    val photosPerSec: Double = 0.0,
+    val elapsedMillis: Long = 0L,
+) {
+    val fraction: Float
+        get() = when {
+            stage == ScanStage.QUERYING -> 0f
+            stage == ScanStage.FINALIZING_PLAN -> 1f
+            totalPhotos <= 0 -> 0f
+            else -> (processedPhotos.toFloat() / totalPhotos.toFloat()).coerceIn(0f, 1f)
+        }
+
+    val percentInt: Int
+        get() = (fraction * 100f).roundToInt().coerceIn(0, 100)
+
+    fun formatCountsLabel(): String =
+        String.format(Locale.US, "%,d / %,d photos", processedPhotos, totalPhotos)
+
+    fun formatCacheBreakdownLabel(): String =
+        String.format(Locale.US, "Cached: %,d • New: %,d", cachedPhotos, newPhotosTotal)
+
+    fun formatThroughputAndElapsedLabel(): String {
+        val elapsedSecs = (elapsedMillis / 1000L).coerceAtLeast(0L)
+        return String.format(
+            Locale.US,
+            "%.1f photos/sec • %ds elapsed",
+            photosPerSec.coerceAtLeast(0.0),
+            elapsedSecs,
+        )
+    }
+}
 
 object ChaffContract {
     fun mapClutterToBucket(clutterKind: String, actionKind: String): SmartBucket {
@@ -228,5 +300,148 @@ object ChaffContract {
         if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
         val gb = mb / 1024.0
         return String.format(Locale.US, "%.2f GB", gb)
+    }
+
+    fun partitionWithCache(
+        entries: List<GalleryInputEntry>,
+        cache: Map<IngestCacheKey, CachedIngestEntry>,
+    ): CachePartitionResult {
+        val sizeCounts = HashMap<Long, Int>(entries.size)
+        for (entry in entries) {
+            sizeCounts[entry.sizeBytes] = (sizeCounts[entry.sizeBytes] ?: 0) + 1
+        }
+
+        val cachedByPath = LinkedHashMap<String, CachedIngestEntry>()
+        val toIngest = ArrayList<PendingIngestItem>()
+
+        for (entry in entries) {
+            val needsExactHash = (sizeCounts[entry.sizeBytes] ?: 0) > 1
+            val key = IngestCacheKey(
+                path = entry.path,
+                sizeBytes = entry.sizeBytes,
+                modifiedEpochSecs = entry.modifiedEpochSecs,
+            )
+            val hit = cache[key]
+            if (hit != null && (!needsExactHash || hit.exactHashComputed)) {
+                val refreshedRecord = JSONObject(hit.recordJson.toString())
+                    .put("content_uri", entry.contentUri)
+                cachedByPath[entry.path] = hit.copy(recordJson = refreshedRecord)
+            } else {
+                toIngest.add(
+                    PendingIngestItem(
+                        entry = entry,
+                        needsExactHash = needsExactHash,
+                    ),
+                )
+            }
+        }
+
+        return CachePartitionResult(
+            cachedRecordsByPath = cachedByPath,
+            toIngest = toIngest,
+        )
+    }
+
+    fun buildIngestChunkRequestJson(
+        batch: List<PendingIngestItem>,
+        options: ScanOptions,
+    ): String {
+        val entriesArray = JSONArray()
+        for (pending in batch) {
+            val entry = pending.entry
+            entriesArray.put(
+                JSONObject()
+                    .put("path", entry.path)
+                    .put("content_uri", entry.contentUri)
+                    .put("size_bytes", entry.sizeBytes)
+                    .put("modified_epoch_secs", entry.modifiedEpochSecs)
+                    .put("needs_exact_hash", pending.needsExactHash),
+            )
+        }
+
+        // Always compute face_confidence during ingestion so cached records adapt dynamically
+        // when the user toggles Face Shield ON/OFF later without re-decoding image pixels.
+        return JSONObject()
+            .put("entries", entriesArray)
+            .put("face_shield_enabled", true)
+            .put("meme_threshold", options.memeThreshold.coerceIn(0, 100))
+            .toString()
+    }
+
+    fun parseIngestChunkResponseJson(
+        rawJson: String,
+        batchByPath: Map<String, GalleryInputEntry>,
+    ): Result<ParsedChunkOutput> = runCatching {
+        val root = JSONObject(rawJson)
+        if (!root.optBoolean("ok", false)) {
+            throw IllegalStateException(
+                root.optString("error", "Native Rust chunk ingestion failed"),
+            )
+        }
+
+        val data = root.getJSONObject("data")
+        val recordsJson = data.optJSONArray("records") ?: JSONArray()
+        val warningsJson = data.optJSONArray("warnings") ?: JSONArray()
+
+        val parsedRecords = ArrayList<CachedIngestEntry>(recordsJson.length())
+        for (i in 0 until recordsJson.length()) {
+            val recObj = recordsJson.getJSONObject(i)
+            val itemObj = recObj.getJSONObject("item")
+            val itemPath = itemObj.optString("path", "")
+            val sourceEntry = batchByPath[itemPath]
+            val sizeBytes = sourceEntry?.sizeBytes ?: itemObj.optLong("byte_size", 0L)
+            val modifiedSecs =
+                sourceEntry?.modifiedEpochSecs ?: itemObj.optLong("modified_at_unix_secs", 0L)
+            val exactComputed = recObj.optBoolean("exact_hash_computed", true)
+
+            parsedRecords.add(
+                CachedIngestEntry(
+                    key = IngestCacheKey(
+                        path = itemPath,
+                        sizeBytes = sizeBytes,
+                        modifiedEpochSecs = modifiedSecs,
+                    ),
+                    exactHashComputed = exactComputed,
+                    recordJson = recObj,
+                ),
+            )
+        }
+
+        val parsedWarnings = ArrayList<JSONObject>(warningsJson.length())
+        for (i in 0 until warningsJson.length()) {
+            warningsJson.optJSONObject(i)?.let { parsedWarnings.add(it) }
+        }
+
+        ParsedChunkOutput(
+            records = parsedRecords,
+            warnings = parsedWarnings,
+        )
+    }
+
+    fun buildFinalizePlanRequestJson(
+        orderedRecords: List<JSONObject>,
+        warnings: List<JSONObject>,
+        options: ScanOptions,
+        nowEpochSecs: Long,
+    ): String {
+        val recordsArray = JSONArray()
+        for (rec in orderedRecords) {
+            recordsArray.put(rec)
+        }
+        val warningsArray = JSONArray()
+        for (warn in warnings) {
+            warningsArray.put(warn)
+        }
+
+        return JSONObject()
+            .put("records", recordsArray)
+            .put("warnings", warningsArray)
+            .put("face_shield_enabled", options.faceShieldEnabled)
+            .put("meme_threshold", options.memeThreshold.coerceIn(0, 100))
+            .put("screenshot_ttl_hours", options.screenshotTtl.hours)
+            .put("enable_ghost_diet", options.enableGhostDiet)
+            .put("now_epoch_secs", nowEpochSecs)
+            .put("run_id", "android-$nowEpochSecs")
+            .toString()
     }
 }

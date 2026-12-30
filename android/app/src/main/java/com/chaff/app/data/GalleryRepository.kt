@@ -6,24 +6,35 @@ import android.graphics.Bitmap
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
 import com.chaff.app.model.ActionCandidate
+import com.chaff.app.model.CachedIngestEntry
 import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
 import com.chaff.app.model.GalleryInputEntry
+import com.chaff.app.model.IngestCacheKey
 import com.chaff.app.model.ScanOptions
+import com.chaff.app.model.ScanProgressState
+import com.chaff.app.model.ScanStage
 import com.chaff.app.model.ShrinkSummary
 import com.chaff.app.nativebridge.ChaffNative
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 
 class GalleryRepository(
     private val contentResolver: ContentResolver,
+    private val cacheStore: IngestCacheStore,
     private val onScanMediaPaths: (Array<String>) -> Unit,
 ) {
+    private val cacheLock = Any()
+
     private val thumbnailCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
@@ -34,20 +45,165 @@ class GalleryRepository(
             .getOrDefault("0.1.0")
     }
 
-    suspend fun scanDeviceGallery(options: ScanOptions): Result<DashboardSummary> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val entries = queryMediaStoreEntries()
-                val nowEpochSecs = System.currentTimeMillis() / 1000L
-                val requestJson = ChaffContract.buildScanRequestJson(
-                    entries = entries,
-                    options = options,
-                    nowEpochSecs = nowEpochSecs,
-                )
-                val responseJson = ChaffNative.nativeScanGallery(requestJson)
-                ChaffContract.parseScanResponseJson(responseJson).getOrThrow()
+    /**
+     * Executes a chunked, cancellable gallery scan backed by `chaff_ingest_cache.json`,
+     * streaming live [`ScanProgressState`] updates after every ~36-photo batch (`REQ-AND-006`).
+     */
+    suspend fun scanDeviceGalleryIncrementally(
+        options: ScanOptions,
+        chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        onProgress: (ScanProgressState) -> Unit,
+    ): DashboardSummary = withContext(Dispatchers.IO) {
+        val startedElapsedMs = SystemClock.elapsedRealtime()
+        onProgress(ScanProgressState(stage = ScanStage.QUERYING))
+
+        currentCoroutineContext().ensureActive()
+        val entries = queryMediaStoreEntries()
+        currentCoroutineContext().ensureActive()
+
+        val existingCache = synchronized(cacheLock) { cacheStore.load() }
+        val partition = ChaffContract.partitionWithCache(entries, existingCache)
+
+        val totalPhotos = entries.size
+        val cachedPhotos = partition.cachedRecordsByPath.size
+        val newTotal = partition.toIngest.size
+
+        val newlyIngestedByPath = LinkedHashMap<String, CachedIngestEntry>(newTotal)
+        val accumulatedWarnings = ArrayList<JSONObject>()
+
+        val chunkLoopStartedMs = SystemClock.elapsedRealtime()
+        onProgress(
+            ScanProgressState(
+                stage = ScanStage.SCANNING_CHUNKS,
+                processedPhotos = cachedPhotos,
+                totalPhotos = totalPhotos,
+                cachedPhotos = cachedPhotos,
+                newPhotosTotal = newTotal,
+                newPhotosProcessed = 0,
+                photosPerSec = 0.0,
+                elapsedMillis = (chunkLoopStartedMs - startedElapsedMs).coerceAtLeast(0L),
+            ),
+        )
+
+        var newProcessedCount = 0
+        var completedAllChunks = false
+        try {
+            if (newTotal > 0) {
+                val safeChunkSize = chunkSize.coerceIn(16, 64)
+                for (batch in partition.toIngest.chunked(safeChunkSize)) {
+                    currentCoroutineContext().ensureActive()
+
+                    val batchByPath = batch.associate { it.entry.path to it.entry }
+                    val chunkReqJson = ChaffContract.buildIngestChunkRequestJson(batch, options)
+                    val chunkRespJson = ChaffNative.nativeIngestChunk(chunkReqJson)
+
+                    currentCoroutineContext().ensureActive()
+                    val parsedChunk = ChaffContract
+                        .parseIngestChunkResponseJson(chunkRespJson, batchByPath)
+                        .getOrThrow()
+
+                    for (cachedEntry in parsedChunk.records) {
+                        newlyIngestedByPath[cachedEntry.key.path] = cachedEntry
+                    }
+                    accumulatedWarnings.addAll(parsedChunk.warnings)
+                    newProcessedCount += batch.size
+
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val totalElapsedMs = (nowMs - startedElapsedMs).coerceAtLeast(0L)
+                    val ingestSecs = ((nowMs - chunkLoopStartedMs).coerceAtLeast(1L)) / 1000.0
+                    val throughput = if (ingestSecs >= 0.05) {
+                        newProcessedCount / ingestSecs
+                    } else {
+                        newProcessedCount.toDouble()
+                    }
+
+                    onProgress(
+                        ScanProgressState(
+                            stage = ScanStage.SCANNING_CHUNKS,
+                            processedPhotos = (cachedPhotos + newProcessedCount)
+                                .coerceAtMost(totalPhotos),
+                            totalPhotos = totalPhotos,
+                            cachedPhotos = cachedPhotos,
+                            newPhotosTotal = newTotal,
+                            newPhotosProcessed = newProcessedCount,
+                            photosPerSec = throughput,
+                            elapsedMillis = totalElapsedMs,
+                        ),
+                    )
+                }
+            }
+            completedAllChunks = true
+        } finally {
+            // Persist partial progress even if cancelled mid-scan so resuming next time is instant
+            if (!completedAllChunks && newlyIngestedByPath.isNotEmpty()) {
+                runCatching {
+                    val mergedPartial = LinkedHashMap<IngestCacheKey, CachedIngestEntry>(
+                        existingCache.size + newlyIngestedByPath.size,
+                    )
+                    mergedPartial.putAll(existingCache)
+                    for (fresh in newlyIngestedByPath.values) {
+                        mergedPartial[fresh.key] = fresh
+                    }
+                    synchronized(cacheLock) {
+                        cacheStore.save(mergedPartial.values)
+                    }
+                }
             }
         }
+
+        currentCoroutineContext().ensureActive()
+        val beforeFinalizeMs = SystemClock.elapsedRealtime()
+        val finalElapsedBeforePlan = (beforeFinalizeMs - startedElapsedMs).coerceAtLeast(0L)
+        val finalIngestSecs = ((beforeFinalizeMs - chunkLoopStartedMs).coerceAtLeast(1L)) / 1000.0
+        val finalThroughput = if (newProcessedCount > 0 && finalIngestSecs >= 0.05) {
+            newProcessedCount / finalIngestSecs
+        } else if (totalPhotos > 0 && finalElapsedBeforePlan > 0L) {
+            totalPhotos / (finalElapsedBeforePlan / 1000.0).coerceAtLeast(0.05)
+        } else {
+            0.0
+        }
+
+        onProgress(
+            ScanProgressState(
+                stage = ScanStage.FINALIZING_PLAN,
+                processedPhotos = totalPhotos,
+                totalPhotos = totalPhotos,
+                cachedPhotos = cachedPhotos,
+                newPhotosTotal = newTotal,
+                newPhotosProcessed = newProcessedCount,
+                photosPerSec = finalThroughput,
+                elapsedMillis = finalElapsedBeforePlan,
+            ),
+        )
+
+        val orderedRecords = ArrayList<JSONObject>(entries.size)
+        val activeCacheEntries = ArrayList<CachedIngestEntry>(entries.size)
+        for (entry in entries) {
+            val resolved = newlyIngestedByPath[entry.path]
+                ?: partition.cachedRecordsByPath[entry.path]
+            if (resolved != null) {
+                orderedRecords.add(resolved.recordJson)
+                activeCacheEntries.add(resolved)
+            }
+        }
+
+        runCatching {
+            synchronized(cacheLock) {
+                cacheStore.save(activeCacheEntries)
+            }
+        }
+
+        currentCoroutineContext().ensureActive()
+        val nowEpochSecs = System.currentTimeMillis() / 1000L
+        val finalizeReqJson = ChaffContract.buildFinalizePlanRequestJson(
+            orderedRecords = orderedRecords,
+            warnings = accumulatedWarnings,
+            options = options,
+            nowEpochSecs = nowEpochSecs,
+        )
+        val finalizeRespJson = ChaffNative.nativeFinalizePlan(finalizeReqJson)
+        ChaffContract.parseScanResponseJson(finalizeRespJson).getOrThrow()
+    }
 
     suspend fun shrinkSelectedCandidates(candidates: List<ActionCandidate>): Result<ShrinkSummary> =
         withContext(Dispatchers.IO) {
@@ -150,12 +306,18 @@ class GalleryRepository(
     }
 
     companion object {
-        fun fromContext(context: android.content.Context): GalleryRepository =
-            GalleryRepository(
-                contentResolver = context.applicationContext.contentResolver,
+        private const val DEFAULT_CHUNK_SIZE = 36
+        private const val CACHE_FILENAME = "chaff_ingest_cache.json"
+
+        fun fromContext(context: android.content.Context): GalleryRepository {
+            val appCtx = context.applicationContext
+            return GalleryRepository(
+                contentResolver = appCtx.contentResolver,
+                cacheStore = IngestCacheStore(File(appCtx.filesDir, CACHE_FILENAME)),
                 onScanMediaPaths = { paths ->
-                    MediaScannerConnection.scanFile(context.applicationContext, paths, null, null)
+                    MediaScannerConnection.scanFile(appCtx, paths, null, null)
                 },
             )
+        }
     }
 }

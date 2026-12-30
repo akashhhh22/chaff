@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaff_core::{
     ActionKind, ChaffConfig, ClutterKind, ConfidenceScore, DietOutcome, FaceDetector, FolderOrigin,
-    HeuristicFaceDetector, MediaId, MediaItem, NoopFaceDetector, PlannedAction, ProtectionLock,
-    ScanEntryInput, ScanReport, ScanWarning, discover_media_files, scan_entries_and_plan,
-    shrink_image_atomic,
+    HeuristicFaceDetector, IngestedRecord, MediaId, MediaItem, NoopFaceDetector, PlannedAction,
+    ProtectionLock, ScanEntryInput, ScanReport, ScanResult, ScanWarning, discover_media_files,
+    finalize_ingested_records, ingest_entries_chunk, scan_entries_and_plan, shrink_image_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,8 +34,8 @@ pub struct VersionData {
     pub offline_only: bool,
 }
 
-/// Explicit Android `MediaStore` item passed in [`ScanRequest`] (`REQ-AND-004`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Explicit Android `MediaStore` item passed in [`ScanRequest`] or [`IngestChunkRequest`] (`REQ-AND-004`, `REQ-AND-006`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AndroidMediaEntry {
     pub path: String,
     pub content_uri: String,
@@ -43,6 +43,8 @@ pub struct AndroidMediaEntry {
     pub size_bytes: Option<u64>,
     #[serde(default)]
     pub modified_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub needs_exact_hash: Option<bool>,
 }
 
 /// JSON input payload for [`scan_gallery_json`] (`REQ-AND-004`).
@@ -119,6 +121,58 @@ pub struct ScanGalleryData {
     pub items: Vec<ScannedItemSummary>,
     pub report: ScanReport,
     pub warnings: Vec<ScanWarning>,
+}
+
+/// Alias for [`ScanGalleryData`] returned by single-shot scan and chunked finalize (`REQ-AND-006`).
+pub type ScanResponseDto = ScanGalleryData;
+
+/// Input payload for [`ingest_chunk_json`] (`REQ-AND-006`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IngestChunkRequest {
+    #[serde(default)]
+    pub entries: Vec<AndroidMediaEntry>,
+    #[serde(default)]
+    pub face_scores: Option<HashMap<String, u8>>,
+    #[serde(default)]
+    pub face_shield_enabled: Option<bool>,
+    #[serde(default)]
+    pub face_shield_threshold: Option<u8>,
+    #[serde(default)]
+    pub meme_threshold: Option<u8>,
+}
+
+/// Output payload inside `FfiResponse<IngestChunkData>` (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestChunkData {
+    pub records: Vec<IngestedRecord>,
+    pub warnings: Vec<ScanWarning>,
+}
+
+/// Input payload for [`finalize_plan_json`] (`REQ-AND-006`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FinalizePlanRequest {
+    #[serde(default)]
+    pub records: Vec<IngestedRecord>,
+    #[serde(default)]
+    pub warnings: Vec<ScanWarning>,
+    #[serde(default)]
+    pub now_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub memes_only: Option<bool>,
+    #[serde(default)]
+    pub enable_ghost_diet: Option<bool>,
+    #[serde(default)]
+    pub meme_threshold: Option<u8>,
+    #[serde(default)]
+    pub face_shield_enabled: Option<bool>,
+    #[serde(default)]
+    pub face_shield_threshold: Option<u8>,
+    #[serde(default)]
+    pub screenshot_ttl_hours: Option<u64>,
+    #[serde(default)]
+    pub diet_min_bytes: Option<u64>,
 }
 
 /// Optional structured item inside [`ShrinkImagesRequest`].
@@ -313,6 +367,104 @@ fn describe_item_retention(item: &MediaItem) -> String {
     }
 }
 
+fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
+    let items_by_id: BTreeMap<MediaId, &MediaItem> =
+        scan_res.items.iter().map(|i| (i.id, i)).collect();
+    let actions_by_id: BTreeMap<MediaId, &PlannedAction> = scan_res
+        .plan
+        .actions()
+        .iter()
+        .map(|a| (a.media_id(), a))
+        .collect();
+
+    let mut trash_uris = Vec::new();
+    let mut diet_paths = Vec::new();
+    let mut actions = Vec::with_capacity(scan_res.plan.actions().len());
+
+    for act in scan_res.plan.actions() {
+        let id = act.media_id();
+        let content_uri = scan_res.content_uris.get(&id).cloned();
+        let meme_score = scan_res
+            .meme_assessments
+            .get(&id)
+            .map_or(0, |m| m.meme_score.get());
+        let locks: Vec<ProtectionLock> = items_by_id
+            .get(&id)
+            .map(|it| it.protection_locks().iter().copied().collect())
+            .unwrap_or_default();
+        let conf = act.confidence().get();
+        let reason = describe_clutter_reason(act.clutter(), meme_score, conf);
+
+        if act.kind().is_destructive() {
+            if let Some(ref uri) = content_uri {
+                trash_uris.push(uri.clone());
+            }
+        } else if act.kind() == ActionKind::GhostDiet {
+            diet_paths.push(act.path().to_string_lossy().into_owned());
+        }
+
+        actions.push(PlannedUriAction {
+            media_id: id.get(),
+            path: act.path().to_string_lossy().into_owned(),
+            content_uri,
+            action_kind: act.kind(),
+            clutter_kind: act.clutter(),
+            reason,
+            confidence: conf,
+            meme_score,
+            protection_locks: locks,
+            reclaimable_bytes: act.estimated_bytes_saved(),
+        });
+    }
+
+    let mut items = Vec::with_capacity(scan_res.items.len());
+    for item in &scan_res.items {
+        let content_uri = scan_res.content_uris.get(&item.id).cloned();
+        let (meme_score, face_confidence) =
+            scan_res.meme_assessments.get(&item.id).map_or((0, 0), |m| {
+                (m.meme_score.get(), m.face_confidence.get())
+            });
+        let locks: Vec<ProtectionLock> = item.protection_locks().iter().copied().collect();
+
+        let (planned_action, clutter_kind, reason, reclaimable_bytes) =
+            if let Some(act) = actions_by_id.get(&item.id) {
+                (
+                    Some(act.kind()),
+                    Some(act.clutter()),
+                    describe_clutter_reason(act.clutter(), meme_score, act.confidence().get()),
+                    act.estimated_bytes_saved(),
+                )
+            } else {
+                (None, None, describe_item_retention(item), 0)
+            };
+
+        items.push(ScannedItemSummary {
+            media_id: item.id.get(),
+            path: item.path.to_string_lossy().into_owned(),
+            content_uri,
+            origin: item.origin,
+            byte_size: item.byte_size,
+            meme_score,
+            face_confidence,
+            protection_locks: locks,
+            planned_action,
+            clutter_kind,
+            reason,
+            reclaimable_bytes,
+        });
+    }
+
+    ScanGalleryData {
+        run_id: scan_res.plan.run_id().to_owned(),
+        trash_uris,
+        diet_paths,
+        actions,
+        items,
+        report: scan_res.report,
+        warnings: scan_res.warnings,
+    }
+}
+
 /// Parses `request_json`, runs parallel streaming scan + planning (with optional ML Kit `face_scores`
 /// and `HeuristicFaceDetector` fallback), and maps actions 1-to-1 to `MediaStore` `content_uri`s
 /// (`REQ-AND-004`, `REQ-AND-005`).
@@ -341,6 +493,7 @@ pub fn scan_gallery_json(request_json: &str) -> String {
                 size_bytes: entry.size_bytes,
                 modified_epoch_secs: entry.modified_epoch_secs,
                 precomputed_face_score,
+                needs_exact_hash: entry.needs_exact_hash.unwrap_or(true),
             });
         }
 
@@ -356,6 +509,7 @@ pub fn scan_gallery_json(request_json: &str) -> String {
                     size_bytes: None,
                     modified_epoch_secs: None,
                     precomputed_face_score,
+                    needs_exact_hash: true,
                 });
             }
         }
@@ -377,101 +531,7 @@ pub fn scan_gallery_json(request_json: &str) -> String {
         )
         .map_err(|e| e.to_string())?;
 
-        let items_by_id: BTreeMap<MediaId, &MediaItem> =
-            scan_res.items.iter().map(|i| (i.id, i)).collect();
-        let actions_by_id: BTreeMap<MediaId, &PlannedAction> = scan_res
-            .plan
-            .actions()
-            .iter()
-            .map(|a| (a.media_id(), a))
-            .collect();
-
-        let mut trash_uris = Vec::new();
-        let mut diet_paths = Vec::new();
-        let mut actions = Vec::with_capacity(scan_res.plan.actions().len());
-
-        for act in scan_res.plan.actions() {
-            let id = act.media_id();
-            let content_uri = scan_res.content_uris.get(&id).cloned();
-            let meme_score = scan_res
-                .meme_assessments
-                .get(&id)
-                .map_or(0, |m| m.meme_score.get());
-            let locks: Vec<ProtectionLock> = items_by_id
-                .get(&id)
-                .map(|it| it.protection_locks().iter().copied().collect())
-                .unwrap_or_default();
-            let conf = act.confidence().get();
-            let reason = describe_clutter_reason(act.clutter(), meme_score, conf);
-
-            if act.kind().is_destructive() {
-                if let Some(ref uri) = content_uri {
-                    trash_uris.push(uri.clone());
-                }
-            } else if act.kind() == ActionKind::GhostDiet {
-                diet_paths.push(act.path().to_string_lossy().into_owned());
-            }
-
-            actions.push(PlannedUriAction {
-                media_id: id.get(),
-                path: act.path().to_string_lossy().into_owned(),
-                content_uri,
-                action_kind: act.kind(),
-                clutter_kind: act.clutter(),
-                reason,
-                confidence: conf,
-                meme_score,
-                protection_locks: locks,
-                reclaimable_bytes: act.estimated_bytes_saved(),
-            });
-        }
-
-        let mut items = Vec::with_capacity(scan_res.items.len());
-        for item in &scan_res.items {
-            let content_uri = scan_res.content_uris.get(&item.id).cloned();
-            let (meme_score, face_confidence) =
-                scan_res.meme_assessments.get(&item.id).map_or((0, 0), |m| {
-                    (m.meme_score.get(), m.face_confidence.get())
-                });
-            let locks: Vec<ProtectionLock> = item.protection_locks().iter().copied().collect();
-
-            let (planned_action, clutter_kind, reason, reclaimable_bytes) =
-                if let Some(act) = actions_by_id.get(&item.id) {
-                    (
-                        Some(act.kind()),
-                        Some(act.clutter()),
-                        describe_clutter_reason(act.clutter(), meme_score, act.confidence().get()),
-                        act.estimated_bytes_saved(),
-                    )
-                } else {
-                    (None, None, describe_item_retention(item), 0)
-                };
-
-            items.push(ScannedItemSummary {
-                media_id: item.id.get(),
-                path: item.path.to_string_lossy().into_owned(),
-                content_uri,
-                origin: item.origin,
-                byte_size: item.byte_size,
-                meme_score,
-                face_confidence,
-                protection_locks: locks,
-                planned_action,
-                clutter_kind,
-                reason,
-                reclaimable_bytes,
-            });
-        }
-
-        Ok(ScanGalleryData {
-            run_id: scan_res.plan.run_id().to_owned(),
-            trash_uris,
-            diet_paths,
-            actions,
-            items,
-            report: scan_res.report,
-            warnings: scan_res.warnings,
-        })
+        Ok(build_scan_gallery_data(scan_res))
     })
 }
 
@@ -567,5 +627,97 @@ pub fn shrink_images_json(request_json: &str) -> String {
             total_saved_bytes,
             results,
         })
+    })
+}
+
+/// Ingests a batch of `MediaStore` entries on a bounded `rayon` pool and returns serializable
+/// [`IngestedRecord`]s + chunk warnings inside `FfiResponse<IngestChunkData>` (`REQ-AND-006`).
+pub fn ingest_chunk_json(request_json: &str) -> String {
+    execute_in_ffi_envelope(|| {
+        let req: IngestChunkRequest = serde_json::from_str(request_json)
+            .map_err(|e| format!("invalid IngestChunkRequest JSON: {e}"))?;
+
+        // Always capture face_confidence during ingestion unless explicitly disabled so cached
+        // IngestedRecords can dynamically toggle Face Shield ON/OFF during finalize_plan_json.
+        let mut config = ChaffConfig {
+            face_shield_enabled: req.face_shield_enabled.unwrap_or(true),
+            ..ChaffConfig::default()
+        };
+        if let Some(raw_face_thresh) = req.face_shield_threshold {
+            let score = ConfidenceScore::try_new(raw_face_thresh).map_err(|e| e.to_string())?;
+            config.face_shield_threshold = score;
+            config.face_shield_min_confidence = score;
+        }
+        if let Some(raw_meme_thresh) = req.meme_threshold {
+            let score = ConfidenceScore::try_new(raw_meme_thresh).map_err(|e| e.to_string())?;
+            config.meme_threshold = score;
+            config.meme_score_threshold = score;
+        }
+
+        let mut scan_inputs = Vec::with_capacity(req.entries.len());
+        for entry in &req.entries {
+            let path = PathBuf::from(&entry.path);
+            let precomputed_face_score = resolve_precomputed_face_score(
+                req.face_scores.as_ref(),
+                Some(entry.content_uri.as_str()),
+                &path,
+            );
+            scan_inputs.push(ScanEntryInput {
+                path,
+                content_uri: Some(entry.content_uri.clone()),
+                size_bytes: entry.size_bytes,
+                modified_epoch_secs: entry.modified_epoch_secs,
+                precomputed_face_score,
+                needs_exact_hash: entry.needs_exact_hash.unwrap_or(true),
+            });
+        }
+
+        let heuristic = HeuristicFaceDetector;
+        let noop = NoopFaceDetector;
+        let fallback_detector: &dyn FaceDetector = if config.face_shield_enabled {
+            &heuristic
+        } else {
+            &noop
+        };
+
+        let out = ingest_entries_chunk(&scan_inputs, &config, fallback_detector);
+        Ok(IngestChunkData {
+            records: out.records,
+            warnings: out.warnings,
+        })
+    })
+}
+
+/// Finalizes an `ActionPlan` and [`ScanResponseDto`] from combined cached + freshly-ingested
+/// [`IngestedRecord`]s inside `FfiResponse<ScanGalleryData>` (`REQ-AND-006`).
+pub fn finalize_plan_json(request_json: &str) -> String {
+    execute_in_ffi_envelope(|| {
+        let req: FinalizePlanRequest = serde_json::from_str(request_json)
+            .map_err(|e| format!("invalid FinalizePlanRequest JSON: {e}"))?;
+
+        let proxy_scan_req = ScanRequest {
+            now_epoch_secs: req.now_epoch_secs,
+            run_id: req.run_id.clone(),
+            memes_only: req.memes_only,
+            enable_ghost_diet: req.enable_ghost_diet,
+            meme_threshold: req.meme_threshold,
+            face_shield_enabled: req.face_shield_enabled,
+            face_shield_threshold: req.face_shield_threshold,
+            screenshot_ttl_hours: req.screenshot_ttl_hours,
+            diet_min_bytes: req.diet_min_bytes,
+            ..ScanRequest::default()
+        };
+        let config = build_scan_config(&proxy_scan_req)?;
+        let now_epoch_secs = req.now_epoch_secs.unwrap_or_else(current_epoch_secs);
+        let run_id = req
+            .run_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("android-run-{now_epoch_secs}"));
+
+        let scan_res =
+            finalize_ingested_records(&req.records, req.warnings, &config, now_epoch_secs, &run_id)
+                .map_err(|e| e.to_string())?;
+
+        Ok(build_scan_gallery_data(scan_res))
     })
 }

@@ -3,7 +3,7 @@ package com.chaff.app.nativebridge
 /**
  * Ultra-lean JNI binding to `libchaff_ffi.so` (`crates/chaff-ffi/src/jni_bridge.rs`).
  *
- * Every method returns a panic-safe `FfiResponse<T>` JSON envelope (`REQ-AND-003`, `REQ-AND-005`).
+ * Every method returns a panic-safe `FfiResponse<T>` JSON envelope (`REQ-AND-003`, `REQ-AND-005`, `REQ-AND-006`).
  */
 object ChaffNative {
     init {
@@ -15,6 +15,12 @@ object ChaffNative {
 
     @JvmStatic
     external fun nativeScanGallery(requestJson: String): String
+
+    @JvmStatic
+    external fun nativeIngestChunk(requestJson: String): String
+
+    @JvmStatic
+    external fun nativeFinalizePlan(requestJson: String): String
 
     @JvmStatic
     external fun nativeShrinkImages(requestJson: String): String

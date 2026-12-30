@@ -20,7 +20,7 @@ flowchart LR
 
 ---
 
-## 2. Numbered Android Requirements (`REQ-AND-001..005`)
+## 2. Numbered Android Requirements (`REQ-AND-001..006`)
 
 ### `REQ-AND-001` — Zero-Internet Privacy Guarantee
 1. The Android application's merged `AndroidManifest.xml` MUST NEVER declare `android.permission.INTERNET` or `android.permission.ACCESS_NETWORK_STATE` in production builds (`tools:node="remove"` enforced on `android.permission.INTERNET` to block accidental transitive AAR manifest merging).
@@ -48,6 +48,8 @@ flowchart LR
 3. **JNI Entrypoints** (bound to Kotlin `package com.chaff.app.nativebridge`, `object ChaffNative`):
    - `Java_com_chaff_app_nativebridge_ChaffNative_nativeVersion(JNIEnv, JClass) -> jstring`
    - `Java_com_chaff_app_nativebridge_ChaffNative_nativeScanGallery(JNIEnv, JClass, JString) -> jstring`
+   - `Java_com_chaff_app_nativebridge_ChaffNative_nativeIngestChunk(JNIEnv, JClass, JString) -> jstring`
+   - `Java_com_chaff_app_nativebridge_ChaffNative_nativeFinalizePlan(JNIEnv, JClass, JString) -> jstring`
    - `Java_com_chaff_app_nativebridge_ChaffNative_nativeShrinkImages(JNIEnv, JClass, JString) -> jstring`
    - All exports use Rust 2024 `#[unsafe(no_mangle)] pub extern "system"`.
 
@@ -78,6 +80,20 @@ flowchart LR
      { "ok": false, "error": "descriptive error message" }
      ```
 
+### `REQ-AND-006` — Live Scan Progress Meter, Chunked Ingestion & Incremental Cache
+1. **Two-Stage Chunked JNI Pipeline (`nativeIngestChunk` + `nativeFinalizePlan`)**:
+   - Large mobile galleries (2,000–20,000+ photos) MUST NOT block the UI behind an opaque single-call spinner.
+   - `nativeIngestChunk(requestJson)` ingests small batches (~32–40 `MediaStore` entries per chunk) on a bounded `rayon` worker pool (`min(4, available_parallelism)` threads) with strict `image::Limits` (`max_image_width = 16384`, `max_image_height = 16384`, `max_alloc = 128 MiB`), extracting EXIF, `PerceptualHash`, `QualityScore`, `LumaStats`, flat-UI ratio, and meme/face signals, immediately dropping decoded frames, and returning serializable `IngestedRecord`s + `ScanWarning`s.
+   - **Size-Gated `blake3` Optimization (`needs_exact_hash: bool`)**: Because two files of unequal byte size can never be byte-for-byte identical, callers pass `needs_exact_hash = true` ONLY when an entry's `size_bytes` occurs more than once in the gallery. When `needs_exact_hash == false`, `chaff-core` streams EXIF and image decode without full-file `blake3` hashing and assigns a unique per-file metadata sentinel digest (`exact_hash_computed = false`).
+   - `nativeFinalizePlan(requestJson)` accepts the combined `Vec<IngestedRecord>` (cached + newly ingested) and `Vec<ScanWarning>`, running the deterministic 6-stage Chaff planner in `< 50 ms` and returning the exact same `ScanGalleryData` (`ScanResponseDto`) as single-shot `nativeScanGallery`.
+2. **Equivalence Invariant**:
+   - Partitioning any gallery into arbitrary chunks for `ingest_chunk_json` followed by `finalize_plan_json` MUST produce the exact same `ActionPlan` and `ScanGalleryData` as single-shot `scan_gallery_json`.
+3. **Incremental On-Device Cache (`filesDir/chaff_ingest_cache.json`)**:
+   - The Android client persists `IngestedRecord`s keyed by `(path, size_bytes, modified_epoch_secs)` in app-private storage (`Context.filesDir`).
+   - Repeat scans reuse unchanged cached records (re-ingesting an entry only if it is new/modified or newly requires `needs_exact_hash = true` while `exact_hash_computed == false`).
+4. **Material 3 Live Scan Meter & Cooperative Cancellation**:
+   - While scanning, the dashboard displays a determinate progress bar (`0% -> 100%`), exact processed/total photo count (`processed / total`, plus `Cached` vs. `New` breakdown), live throughput (`photos/sec`) + elapsed seconds, current pipeline stage label (`Querying gallery...` -> `Scanning chunks...` -> `Clustering & building plan...`), and a working **Cancel** button (`Job.cancel()`) wrapped in `try / finally` so UI state always resets cleanly.
+
 ---
 
 ## 3. Requirement-to-Test Traceability (`crates/chaff-ffi/tests/acceptance_ffi.rs`)
@@ -89,4 +105,5 @@ flowchart LR
 | `REQ-AND-003` | `req_and_003_version_and_lean_ffi_dependency_tree` |
 | `REQ-AND-004` | `req_and_004_mediastore_batch_scan_maps_content_uris_and_honors_face_scores_with_fallback` |
 | `REQ-AND-005` | `req_and_005_invalid_json_and_intercepted_panics_return_safe_error_envelope` |
+| `REQ-AND-006` | `req_and_006_chunked_ingest_and_finalize_matches_single_shot_scan_plan` & `req_and_006_cached_records_dynamically_adapt_to_updated_options_and_error_envelopes` |
 | `REQ-DIET` over FFI | `req_and_diet_shrink_images_json_compacts_unlocked_and_skips_protected` |

@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -40,11 +39,11 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -80,10 +79,13 @@ import com.chaff.app.model.ActionCandidate
 import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
 import com.chaff.app.model.ScanOptions
+import com.chaff.app.model.ScanProgressState
 import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.model.SmartBucket
 import com.chaff.app.ui.ChaffIcons
 import com.chaff.app.ui.ChaffTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -133,6 +135,8 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     var engineVersion by remember { mutableStateOf("0.1.0") }
     var options by remember { mutableStateOf(ScanOptions()) }
     var isScanning by remember { mutableStateOf(false) }
+    var scanProgress by remember { mutableStateOf<ScanProgressState?>(null) }
+    var activeScanJob by remember { mutableStateOf<Job?>(null) }
     var isApplyingAction by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf<DashboardSummary?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -149,16 +153,32 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     fun triggerGalleryScan(currentOptions: ScanOptions = options) {
         if (isScanning) return
         isScanning = true
+        scanProgress = ScanProgressState()
         errorMessage = null
-        scope.launch {
-            val res = repository.scanDeviceGallery(currentOptions)
-            isScanning = false
-            res.onSuccess { data ->
+        val job = scope.launch {
+            try {
+                val data = repository.scanDeviceGalleryIncrementally(
+                    options = currentOptions,
+                    onProgress = { progressSnapshot ->
+                        scanProgress = progressSnapshot
+                    },
+                )
                 summary = data
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 errorMessage = err.message ?: "Unable to scan local gallery."
+            } finally {
+                isScanning = false
+                scanProgress = null
+                activeScanJob = null
             }
         }
+        activeScanJob = job
+    }
+
+    fun cancelActiveScan() {
+        activeScanJob?.cancel()
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -253,12 +273,14 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 options = options,
                 summary = summary,
                 isScanning = isScanning,
+                scanProgress = scanProgress,
                 errorMessage = errorMessage,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
                 onOptionsChange = { updated -> options = updated },
                 onScanClick = { triggerGalleryScan(options) },
+                onCancelScanClick = { cancelActiveScan() },
                 onOpenBucket = { bucket ->
                     val candidates = summary?.byBucket?.get(bucket).orEmpty()
                     if (candidates.isNotEmpty()) {
@@ -445,10 +467,12 @@ private fun DashboardScreen(
     options: ScanOptions,
     summary: DashboardSummary?,
     isScanning: Boolean,
+    scanProgress: ScanProgressState?,
     errorMessage: String?,
     modifier: Modifier = Modifier,
     onOptionsChange: (ScanOptions) -> Unit,
     onScanClick: () -> Unit,
+    onCancelScanClick: () -> Unit,
     onOpenBucket: (SmartBucket) -> Unit,
 ) {
     LazyColumn(
@@ -501,20 +525,21 @@ private fun DashboardScreen(
         }
 
         item {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+            if (isScanning && scanProgress != null) {
+                LiveScanMeterCard(
+                    progress = scanProgress,
+                    onCancelClick = onCancelScanClick,
+                )
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Bottom,
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
@@ -533,25 +558,14 @@ private fun DashboardScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                    }
 
-                    Button(
-                        onClick = onScanClick,
-                        enabled = !isScanning,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(vertical = 13.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        if (isScanning) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp),
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text("Scanning Gallery On-Device…")
-                        } else {
-                            Text("Scan Phone Gallery")
+                        Button(
+                            onClick = onScanClick,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 13.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (summary == null) "Scan Phone Gallery" else "Rescan Phone Gallery")
                         }
                     }
                 }
@@ -592,6 +606,92 @@ private fun DashboardScreen(
                 reclaimableBytes = bytes,
                 onClick = { onOpenBucket(bucket) },
             )
+        }
+    }
+}
+
+@Composable
+private fun LiveScanMeterCard(
+    progress: ScanProgressState,
+    onCancelClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = progress.stage.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "${progress.percentInt}%",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            LinearProgressIndicator(
+                progress = { progress.fraction },
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = progress.formatCountsLabel(),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = progress.formatCacheBreakdownLabel(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = progress.formatThroughputAndElapsedLabel(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = onCancelClick,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = "Cancel",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
         }
     }
 }
