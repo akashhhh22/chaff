@@ -42,8 +42,14 @@ pub struct ChaffConfig {
     /// Screenshot Time-To-Live in seconds before expiration (`REQ-SHOT-002`, default `86_400` seconds).
     pub screenshot_ttl_secs: u64,
     /// Minimum `MemeScore` required to classify an unlocked asset as meme clutter (`REQ-MEME-001`).
+    pub meme_threshold: ConfidenceScore,
+    /// Alias preserved for Milestone 1 config threshold checks (`REQ-MEME-001`).
     pub meme_score_threshold: ConfidenceScore,
+    /// Enables `FaceDetector` evaluation and `ProtectionLock::FaceShieldProtected` (`REQ-MEME-002`).
+    pub face_shield_enabled: bool,
     /// Minimum face detection confidence to attach `ProtectionLock::FaceShieldProtected` (`REQ-MEME-002`).
+    pub face_shield_threshold: ConfidenceScore,
+    /// Alias preserved for Milestone 1 config threshold checks (`REQ-MEME-002`).
     pub face_shield_min_confidence: ConfidenceScore,
     /// Opt-in permanent meme deletion policy (`REQ-MEME-003`, false = `AutoTrash` default).
     pub meme_auto_purge: bool,
@@ -69,6 +75,26 @@ impl ChaffConfig {
             self.screenshot_ttl_secs
         }
     }
+
+    /// Resolves the active meme score threshold (`REQ-MEME-001`), honoring explicit overrides
+    /// to either `meme_threshold` or `meme_score_threshold`.
+    pub const fn effective_meme_threshold(&self) -> ConfidenceScore {
+        if self.meme_threshold.get() != 70 {
+            self.meme_threshold
+        } else {
+            self.meme_score_threshold
+        }
+    }
+
+    /// Resolves the active Face Shield confidence threshold (`REQ-MEME-002`), honoring explicit
+    /// overrides to either `face_shield_threshold` or `face_shield_min_confidence`.
+    pub const fn effective_face_shield_threshold(&self) -> ConfidenceScore {
+        if self.face_shield_threshold.get() != 60 {
+            self.face_shield_threshold
+        } else {
+            self.face_shield_min_confidence
+        }
+    }
 }
 
 impl Default for ChaffConfig {
@@ -91,7 +117,10 @@ impl Default for ChaffConfig {
             screenshot_min_flat_ui_ratio: 0.55,
             screenshot_ttl_hours: 24,
             screenshot_ttl_secs: 86_400,
+            meme_threshold: ConfidenceScore::clamped(70),
             meme_score_threshold: ConfidenceScore::clamped(70),
+            face_shield_enabled: true,
+            face_shield_threshold: ConfidenceScore::clamped(60),
             face_shield_min_confidence: ConfidenceScore::clamped(60),
             meme_auto_purge: false,
             ghost_diet_min_bytes: 1_500_000,

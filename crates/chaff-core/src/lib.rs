@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod exif;
 pub mod hash;
+pub mod meme;
 pub mod model;
 pub mod quality;
 pub mod screenshot;
@@ -23,6 +24,10 @@ pub use hash::{
     GrayPreview, center_crop_laplacian_variance, compute_dhash, compute_perceptual_hash,
     compute_phash, downscale_grayscale, downscale_grayscale_max_edge, hash_bytes_blake3,
     hash_reader_blake3, laplacian_sharpness_variance,
+};
+pub use meme::{
+    FaceDetector, HeuristicFaceDetector, MemeAssessment, MemeSignal, NoopFaceDetector,
+    evaluate_meme, plan_meme_cleanup, record_meme_assessment,
 };
 pub use model::{
     ActionKind, ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, ExecutionMode,
