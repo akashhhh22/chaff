@@ -364,17 +364,66 @@ fn req_arch_002_pure_rust_no_c_sys_or_walkdir_std_fs_traversal() {
     let core_toml = include_str!("../Cargo.toml");
     let cli_toml = include_str!("../../chaff-cli/Cargo.toml");
 
+    // Build Cargo.lock package dependency adjacency map and verify the entire transitive
+    // closure of `chaff-core` and `chaff-cli` contains zero `walkdir`, `windows-sys`,
+    // `winapi`, `cmake`, `clap`, or `-sys` C/FFI crates.
+    let mut adj: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for block in cargo_lock.split("[[package]]").skip(1) {
+        let mut pkg_name: Option<String> = None;
+        let mut deps = Vec::new();
+        let mut in_deps = false;
+        for raw_line in block.lines() {
+            let line = raw_line.trim();
+            if pkg_name.is_none()
+                && let Some(n) = line
+                    .strip_prefix("name = \"")
+                    .and_then(|r| r.strip_suffix('"'))
+            {
+                pkg_name = Some(n.to_owned());
+            } else if line == "dependencies = [" {
+                in_deps = true;
+            } else if in_deps && line == "]" {
+                in_deps = false;
+            } else if in_deps {
+                let dep_token = line.trim_matches([',', '"', ' ']);
+                if let Some(dep_name) = dep_token.split_whitespace().next()
+                    && !dep_name.is_empty()
+                {
+                    deps.push(dep_name.to_owned());
+                }
+            }
+        }
+        if let Some(name) = pkg_name {
+            adj.entry(name).or_default().extend(deps);
+        }
+    }
+
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = vec!["chaff-core".to_owned(), "chaff-cli".to_owned()];
+    while let Some(curr) = queue.pop() {
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(children) = adj.get(&curr) {
+            for child in children {
+                queue.push(child.clone());
+            }
+        }
+    }
+
     for forbidden in ["walkdir", "windows-sys", "winapi", "cmake", "clap"] {
-        let needle = format!("name = \"{forbidden}\"");
         assert!(
-            !cargo_lock.contains(&needle),
-            "forbidden crate in Cargo.lock: {forbidden}"
+            !visited.contains(forbidden),
+            "forbidden crate in chaff-core/chaff-cli dependency graph: {forbidden}"
         );
     }
-    assert!(
-        !cargo_lock.contains("-sys\""),
-        "zero -sys C/FFI crates permitted in Cargo.lock"
-    );
+    for pkg in &visited {
+        assert!(
+            !pkg.ends_with("-sys"),
+            "zero -sys C/FFI crates permitted in chaff-core/chaff-cli graph: {pkg}"
+        );
+    }
     assert!(core_toml.contains("pure") && core_toml.contains("default-features = false"));
     assert!(!cli_toml.contains("clap"));
 

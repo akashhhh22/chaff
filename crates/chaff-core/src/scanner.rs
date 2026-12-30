@@ -1,11 +1,12 @@
 //! Pure-stdlib `std::fs::read_dir` walker, `rayon` streaming ingestion, and unified priority
-//! planner (`REQ-ARCH-001..003`).
+//! planner (`REQ-ARCH-001..003`, `REQ-AND-004`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use image::DynamicImage;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,16 @@ use crate::quality::{LumaStats, classify_quality_defect, compute_luma_stats};
 use crate::screenshot::{compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot};
 
 const TRASH_DIR_NAME: &str = ".chaff-trash";
+
+/// Explicit media entry supplied by platform catalog providers such as Android `MediaStore` (`REQ-AND-004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanEntryInput {
+    pub path: PathBuf,
+    pub content_uri: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub modified_epoch_secs: Option<u64>,
+    pub precomputed_face_score: Option<ConfidenceScore>,
+}
 
 /// Non-fatal warning recorded for unreadable or corrupt media files during scanning (`REQ-ARCH-003`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,10 +69,12 @@ pub struct ScanReport {
     pub warnings_count: usize,
 }
 
-/// Complete output of Phase 1 streaming gallery scan and multi-stage planning (`REQ-ARCH-003`).
+/// Complete output of Phase 1 streaming gallery scan and multi-stage planning (`REQ-ARCH-003`, `REQ-AND-004`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanResult {
     pub items: Vec<MediaItem>,
+    pub meme_assessments: BTreeMap<MediaId, MemeAssessment>,
+    pub content_uris: BTreeMap<MediaId, String>,
     pub report: ScanReport,
     pub plan: ActionPlan,
     pub warnings: Vec<ScanWarning>,
@@ -70,10 +83,19 @@ pub struct ScanResult {
 /// Compact scalar summary returned per worker task after dropping the decoded `DynamicImage` (`REQ-ARCH-003`).
 struct IngestedMedia {
     item: MediaItem,
+    content_uri: Option<String>,
     quality_score: QualityScore,
     luma_stats: LumaStats,
     flat_ui_ratio: f32,
     meme_assessment: MemeAssessment,
+}
+
+struct FixedFaceDetector(ConfidenceScore);
+
+impl FaceDetector for FixedFaceDetector {
+    fn face_confidence(&self, _image: &DynamicImage) -> ConfidenceScore {
+        self.0
+    }
 }
 
 fn is_supported_media_file(path: &Path) -> bool {
@@ -135,29 +157,41 @@ pub fn discover_media_files(root: &Path) -> Result<Vec<PathBuf>, ChaffError> {
     Ok(discovered)
 }
 
-fn ingest_single_file(
-    path: &Path,
+fn ingest_entry(
+    entry: &ScanEntryInput,
     config: &ChaffConfig,
-    face_detector: &dyn FaceDetector,
+    fallback_face_detector: &dyn FaceDetector,
 ) -> Result<IngestedMedia, ScanWarning> {
+    let path = &entry.path;
     let warn = |reason: String| ScanWarning {
         path: path.to_path_buf(),
         reason,
     };
 
     let meta = fs::metadata(path).map_err(|e| warn(e.to_string()))?;
-    let byte_size = meta.len();
+    let byte_size = entry.size_bytes.filter(|&s| s > 0).unwrap_or(meta.len());
     if byte_size == 0 {
         return Err(warn("file is empty (0 bytes)".to_owned()));
     }
 
-    let modified_at_unix_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
+    let modified_at_unix_secs = entry.modified_epoch_secs.unwrap_or_else(|| {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs())
+    });
 
     let raw_bytes = fs::read(path).map_err(|e| warn(e.to_string()))?;
+    let actual_size = raw_bytes.len() as u64;
+    if actual_size == 0 {
+        return Err(warn("file is empty (0 bytes)".to_owned()));
+    }
+    let effective_size = if entry.size_bytes.is_some() {
+        byte_size
+    } else {
+        actual_size
+    };
+
     let blake3_hash = hash_bytes_blake3(&raw_bytes);
     let exif = parse_camera_exif_from_bytes(&raw_bytes);
     let dyn_img = image::load_from_memory(&raw_bytes).map_err(|e| warn(e.to_string()))?;
@@ -177,12 +211,12 @@ fn ingest_single_file(
     let flat_ui_ratio = compute_flat_ui_ratio(&dyn_img, config.preview_max_edge)
         .map_err(|e| warn(e.to_string()))?;
 
-    let id = MediaId::from_path_and_size(path, byte_size);
+    let id = MediaId::from_path_and_size(path, effective_size);
     let origin = FolderOrigin::from_path(path);
     let mut probe_item = MediaItem::new(
         id,
         path.to_path_buf(),
-        byte_size,
+        effective_size,
         modified_at_unix_secs,
         (w, h),
         origin,
@@ -191,13 +225,22 @@ fn ingest_single_file(
         perceptual_hash,
     );
 
+    let fixed_detector;
+    let active_detector: &dyn FaceDetector = match entry.precomputed_face_score {
+        Some(score) => {
+            fixed_detector = FixedFaceDetector(score);
+            &fixed_detector
+        }
+        None => fallback_face_detector,
+    };
+
     // Extract pixel-based meme & face confidence signals now, while deferring ProtectionLock
-    // attachment to Step 3 of `scan_and_plan` (after Step 1/2 duplicate & burst judging).
-    let meme_assessment = evaluate_meme(&mut probe_item, &dyn_img, 1, config, face_detector);
+    // attachment to Step 3 of planning (after Step 1/2 duplicate & burst judging).
+    let meme_assessment = evaluate_meme(&mut probe_item, &dyn_img, 1, config, active_detector);
     let item = MediaItem::new(
         id,
         path.to_path_buf(),
-        byte_size,
+        effective_size,
         modified_at_unix_secs,
         (w, h),
         origin,
@@ -211,6 +254,7 @@ fn ingest_single_file(
 
     Ok(IngestedMedia {
         item,
+        content_uri: entry.content_uri.clone(),
         quality_score,
         luma_stats,
         flat_ui_ratio,
@@ -228,8 +272,7 @@ fn is_camera_keeper(item: &MediaItem) -> bool {
 
 /// Streams all supported media under `root` in parallel via `rayon`, immediately dropping decoded
 /// `DynamicImage` frames inside each worker closure (`REQ-ARCH-003`), and builds a deterministic
-/// [`ActionPlan`] across exact duplicates -> bursts/near-duplicates -> memes/Face Shield ->
-/// exposure/blur defects -> screenshot TTL -> optional Ghost Diet.
+/// [`ActionPlan`].
 pub fn scan_and_plan(
     root: &Path,
     config: &ChaffConfig,
@@ -237,25 +280,60 @@ pub fn scan_and_plan(
     now_epoch_secs: u64,
     run_id: &str,
 ) -> Result<ScanResult, ChaffError> {
-    let paths = discover_media_files(root)?;
+    let entries: Vec<ScanEntryInput> = discover_media_files(root)?
+        .into_iter()
+        .map(|path| ScanEntryInput {
+            path,
+            content_uri: None,
+            size_bytes: None,
+            modified_epoch_secs: None,
+            precomputed_face_score: None,
+        })
+        .collect();
 
-    let ingested_results: Vec<Result<IngestedMedia, ScanWarning>> = paths
+    scan_entries_and_plan(&entries, config, face_detector, now_epoch_secs, run_id)
+}
+
+/// Streams an explicit slice of [`ScanEntryInput`] items (from Android `MediaStore` or directory
+/// discovery) across `rayon` workers and executes the deterministic 6-stage Chaff planning
+/// pipeline (`REQ-ARCH-003`, `REQ-AND-004`).
+pub fn scan_entries_and_plan(
+    entries: &[ScanEntryInput],
+    config: &ChaffConfig,
+    fallback_face_detector: &dyn FaceDetector,
+    now_epoch_secs: u64,
+    run_id: &str,
+) -> Result<ScanResult, ChaffError> {
+    let ingested_results: Vec<Result<IngestedMedia, ScanWarning>> = entries
         .par_iter()
-        .map(|path| ingest_single_file(path, config, face_detector))
+        .map(|entry| ingest_entry(entry, config, fallback_face_detector))
         .collect();
 
     let mut items = Vec::with_capacity(ingested_results.len());
+    let mut content_uris = BTreeMap::new();
     let mut quality_by_id = BTreeMap::new();
     let mut luma_by_id = BTreeMap::new();
     let mut flat_ui_by_id = BTreeMap::new();
     let mut meme_by_id = BTreeMap::new();
     let mut forward_counts = BTreeMap::new();
     let mut warnings = Vec::new();
+    let mut seen_ids = BTreeSet::new();
 
     for res in ingested_results {
         match res {
-            Ok(ing) => {
+            Ok(mut ing) => {
                 let id = ing.item.id;
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+                if ing.meme_assessment.face_shield_triggered && !is_camera_keeper(&ing.item) {
+                    ing.item
+                        .add_protection_lock(ProtectionLock::FaceShieldProtected);
+                    ing.meme_assessment.recommended_disposition = Disposition::Keep;
+                }
+                if let Some(uri) = ing.content_uri {
+                    content_uris.insert(id, uri);
+                }
                 quality_by_id.insert(id, ing.quality_score);
                 luma_by_id.insert(id, ing.luma_stats);
                 flat_ui_by_id.insert(id, ing.flat_ui_ratio);
@@ -267,8 +345,6 @@ pub fn scan_and_plan(
         }
     }
 
-    // Run cluster discovery on lightweight metadata clones first so we compute forward counts
-    // and only lock true non-meme originals when not operating in `--memes-only` mode.
     let mut exact_probe = items.clone();
     let exact_clusters = cluster_exact_duplicates(&mut exact_probe);
 
@@ -290,7 +366,6 @@ pub fn scan_and_plan(
         }
     }
 
-    // Stage 2a probe: rapid-fire camera bursts among items not rejected as exact duplicates.
     let mut burst_probe: Vec<MediaItem> = items
         .iter()
         .filter(|i| !exact_reject_ids.contains(&i.id))
@@ -304,7 +379,6 @@ pub fn scan_and_plan(
         }
     }
 
-    // Stage 2b probe: perceptual near-duplicates among remaining items.
     let mut near_probe: Vec<MediaItem> = items
         .iter()
         .filter(|i| !exact_reject_ids.contains(&i.id) && !burst_reject_ids.contains(&i.id))
@@ -327,7 +401,6 @@ pub fn scan_and_plan(
         }
     }
 
-    // Apply repeated-forward boost to meme assessments now that cluster sizes are known.
     for item in &items {
         if let Some(assess) = meme_by_id.get_mut(&item.id) {
             let count = forward_counts.get(&item.id).copied().unwrap_or(1);
@@ -335,8 +408,6 @@ pub fn scan_and_plan(
         }
     }
 
-    // Attach survivor ProtectionLocks onto real `items` (excluding unprotected viral memes
-    // so duplicate meme copies don't shield one copy from Meme Terminator).
     let index_by_id: BTreeMap<MediaId, usize> =
         items.iter().enumerate().map(|(idx, i)| (i.id, idx)).collect();
 
@@ -381,7 +452,6 @@ pub fn scan_and_plan(
     let mut scheduled_ids = BTreeSet::new();
 
     if !config.memes_only {
-        // Priority 1: Exact duplicates (REQ-DUP-001)
         for c in &exact_clusters {
             for &id in c
                 .duplicate_ids
@@ -407,7 +477,6 @@ pub fn scan_and_plan(
             }
         }
 
-        // Priority 2a: Burst rejects (REQ-DUP-003)
         for b in &burst_clusters {
             for &id in b.rejected_ids.iter().chain(b.protected_retained_ids.iter()) {
                 if scheduled_ids.contains(&id) {
@@ -429,7 +498,6 @@ pub fn scan_and_plan(
             }
         }
 
-        // Priority 2b: Perceptual near-duplicates (REQ-DUP-002)
         for c in &near_clusters {
             for &id in c
                 .duplicate_ids
@@ -456,9 +524,6 @@ pub fn scan_and_plan(
         }
     }
 
-    // Priority 3: Meme Terminator + Face Shield (REQ-MEME-001..003)
-    // Attach FaceShieldProtected to any non-scheduled EXIF-stripped / messaging / meme-candidate
-    // item whose face confidence met threshold so real family photos never get deleted.
     for item in &mut items {
         if scheduled_ids.contains(&item.id) {
             continue;
@@ -476,8 +541,6 @@ pub fn scan_and_plan(
     }
 
     if !config.memes_only {
-        // Priority 4: Pocket-dark / Overexposed / Blurry sweeper (REQ-BLUR-001..003)
-        // Exclude screenshots (light-mode white UIs & dark-mode OLED UIs belong to Screenshot TTL).
         for item in &items {
             if scheduled_ids.contains(&item.id) {
                 continue;
@@ -502,7 +565,6 @@ pub fn scan_and_plan(
             }
         }
 
-        // Priority 5: Screenshot TTL Decay (REQ-SHOT-001..002)
         for item in &items {
             if scheduled_ids.contains(&item.id) {
                 continue;
@@ -524,7 +586,6 @@ pub fn scan_and_plan(
             }
         }
 
-        // Priority 6: Optional Ghost Diet keeper compaction (REQ-DIET-001..003)
         if config.enable_ghost_diet {
             plan_diet_candidates(&mut plan, &items, config)?;
         }
@@ -534,6 +595,8 @@ pub fn scan_and_plan(
 
     Ok(ScanResult {
         items,
+        meme_assessments: meme_by_id,
+        content_uris,
         report,
         plan,
         warnings,

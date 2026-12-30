@@ -3,11 +3,18 @@ resolver = "3"
 members = [
     "crates/chaff-core",
     "crates/chaff-cli",
+    "crates/chaff-ffi",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+[workspace.dependencies]
+chaff-core = { path = "crates/chaff-core" }
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = "z"

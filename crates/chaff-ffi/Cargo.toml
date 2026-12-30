@@ -1,0 +1,13 @@
+[package]
+name = "chaff-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chaff-core.workspace = true
+jni.workspace = true
+serde.workspace = true
+serde_json.workspace = true

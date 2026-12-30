@@ -43,7 +43,10 @@ pub use model::{
     ProtectionLock, UndoEntry, UndoManifest,
 };
 pub use quality::{LumaStats, classify_quality_defect, compute_luma_stats, sweep_quality_defects};
-pub use scanner::{ScanReport, ScanResult, ScanWarning, discover_media_files, scan_and_plan};
+pub use scanner::{
+    ScanEntryInput, ScanReport, ScanResult, ScanWarning, discover_media_files, scan_and_plan,
+    scan_entries_and_plan,
+};
 pub use screenshot::{
     compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot,
     sweep_expired_screenshots,
