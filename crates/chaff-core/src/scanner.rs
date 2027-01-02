@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cluster::{
     BurstCluster, QualityScore, cluster_and_judge_bursts, cluster_exact_duplicates,
-    cluster_near_duplicates, score_quality_from_preview,
+    cluster_near_duplicates_with_luma, score_quality_from_preview,
 };
 use crate::config::ChaffConfig;
 use crate::diet::plan_diet_candidates;
@@ -617,7 +617,11 @@ pub fn finalize_ingested_records(
         .filter(|i| !exact_reject_ids.contains(&i.id) && !burst_reject_ids.contains(&i.id))
         .cloned()
         .collect();
-    let near_clusters = cluster_near_duplicates(&mut near_probe, config);
+    let mean_luma_by_id: BTreeMap<MediaId, f64> = luma_by_id
+        .iter()
+        .map(|(&id, s)| (id, s.mean_luma))
+        .collect();
+    let near_clusters = cluster_near_duplicates_with_luma(&mut near_probe, &mean_luma_by_id, config);
     for cluster in &near_clusters {
         let size = 1 + cluster.duplicate_ids.len() + cluster.protected_retained_ids.len();
         if let Some(cnt) = forward_counts.get_mut(&cluster.winner_id) {

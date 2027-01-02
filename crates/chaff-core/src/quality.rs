@@ -9,7 +9,7 @@ use crate::config::ChaffConfig;
 use crate::error::ChaffError;
 use crate::hash::{
     GrayPreview, center_crop_laplacian_variance, downscale_grayscale_max_edge,
-    laplacian_sharpness_variance,
+    grid_3x3_sharpness_and_p95_sobel, laplacian_sharpness_variance,
 };
 use crate::model::{
     ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
@@ -33,6 +33,12 @@ pub struct LumaStats {
     pub global_sharpness: f64,
     /// Center-crop (50%x50%) 3x3 Laplacian variance reused from [`crate::hash::center_crop_laplacian_variance`].
     pub center_sharpness: f64,
+    /// Maximum 3x3 Laplacian variance across the 3x3 (9-tile) preview grid (`REQ-BLUR-003`).
+    #[serde(default)]
+    pub best_tile_sharpness: f64,
+    /// 95th-percentile normalized Sobel gradient magnitude across the preview (`REQ-BLUR-003`).
+    #[serde(default)]
+    pub p95_sobel_gradient: f64,
 }
 
 /// Computes [`LumaStats`] directly from a compact grayscale preview (`REQ-BLUR-001..003`).
@@ -40,6 +46,7 @@ pub(crate) fn compute_luma_stats_from_preview(preview: &GrayPreview) -> LumaStat
     let global_sharpness =
         laplacian_sharpness_variance(&preview.pixels, preview.width, preview.height);
     let center_sharpness = center_crop_laplacian_variance(preview);
+    let (best_tile_sharpness, p95_sobel_gradient) = grid_3x3_sharpness_and_p95_sobel(preview);
 
     let mut hist = [0u32; 256];
     for &px in &preview.pixels {
@@ -86,6 +93,8 @@ pub(crate) fn compute_luma_stats_from_preview(preview: &GrayPreview) -> LumaStat
         clipped_bright_ratio: (bright_count as f64) / total_f,
         global_sharpness,
         center_sharpness,
+        best_tile_sharpness,
+        p95_sobel_gradient,
     }
 }
 
@@ -132,19 +141,38 @@ pub fn classify_quality_defect(
         return Some((ClutterKind::Overexposed, ConfidenceScore::clamped(score)));
     }
 
-    // 3. REQ-BLUR-003: Blurry camera shot (requires both global AND center-crop sharpness below threshold)
+    // 3. REQ-BLUR-003: 3x3 max-tile blurry camera shot detection (zero false positives on bokeh/sky/walls)
     let is_camera_capture = item.origin == FolderOrigin::Camera
         || item
             .exif
             .as_ref()
             .is_some_and(CameraExif::has_optical_signature);
-    let min_global = f64::from(config.blur_global_laplacian_min);
-    let min_center = f64::from(config.blur_center_laplacian_min);
+    if !is_camera_capture {
+        return None;
+    }
 
-    if is_camera_capture && stats.global_sharpness < min_global && stats.center_sharpness < min_center
+    // Reject naturally smooth scenes (clear sky, fog, blank wall).
+    if stats.luma_std_dev < f64::from(config.blur_min_luma_std_dev) {
+        return None;
+    }
+
+    // If ANY tile or edge percentile is crisp, the photo has an in-focus subject -> KEEP IT.
+    if stats.best_tile_sharpness >= f64::from(config.blur_best_tile_crisp_min)
+        || stats.p95_sobel_gradient >= f64::from(config.blur_p95_sobel_crisp_min)
     {
-        let deficit = if min_center > f64::EPSILON {
-            (1.0 - (stats.center_sharpness / min_center)).clamp(0.0, 1.0)
+        return None;
+    }
+
+    let max_best_tile = f64::from(config.blur_best_tile_laplacian_min);
+    let max_global = f64::from(config.blur_global_laplacian_min);
+    let max_p95_sobel = f64::from(config.blur_p95_sobel_min);
+
+    if stats.best_tile_sharpness < max_best_tile
+        && stats.global_sharpness < max_global
+        && stats.p95_sobel_gradient < max_p95_sobel
+    {
+        let deficit = if max_best_tile > f64::EPSILON {
+            (1.0 - (stats.best_tile_sharpness / max_best_tile)).clamp(0.0, 1.0)
         } else {
             1.0
         };

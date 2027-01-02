@@ -504,6 +504,77 @@ pub fn center_crop_laplacian_variance(preview: &GrayPreview) -> f64 {
     )
 }
 
+/// Splits `preview` into a 3x3 grid (9 tiles) returning `(best_tile_sharpness, p95_sobel_gradient)`
+/// (`REQ-BLUR-003`).
+pub(crate) fn grid_3x3_sharpness_and_p95_sobel(preview: &GrayPreview) -> (f64, f64) {
+    let w = preview.width;
+    let h = preview.height;
+    let stride = w as usize;
+    if w < 3 || h < 3 || preview.pixels.len() < stride.saturating_mul(h as usize) {
+        return (0.0, 0.0);
+    }
+
+    let mut best_tile_sharpness = 0.0f64;
+    for ty in 0..3u32 {
+        let y0 = (h * ty) / 3;
+        let y1 = if ty == 2 { h } else { (h * (ty + 1)) / 3 };
+        let th = y1.saturating_sub(y0);
+        for tx in 0..3u32 {
+            let x0 = (w * tx) / 3;
+            let x1 = if tx == 2 { w } else { (w * (tx + 1)) / 3 };
+            let tw = x1.saturating_sub(x0);
+            let var = laplacian_variance_rect(&preview.pixels, w, h, x0, y0, tw, th);
+            if var > best_tile_sharpness {
+                best_tile_sharpness = var;
+            }
+        }
+    }
+
+    // Normalized 3x3 Sobel gradient magnitude histogram (divide by 4.0 so step edge H -> ~H).
+    let mut hist = [0u32; 512];
+    let mut total_samples = 0u64;
+    let h_usize = h as usize;
+    for y in 1..(h_usize - 1) {
+        let row_t = (y - 1) * stride;
+        let row_m = y * stride;
+        let row_b = (y + 1) * stride;
+        for x in 1..(stride - 1) {
+            let tl = i32::from(preview.pixels[row_t + x - 1]);
+            let t = i32::from(preview.pixels[row_t + x]);
+            let tr = i32::from(preview.pixels[row_t + x + 1]);
+            let l = i32::from(preview.pixels[row_m + x - 1]);
+            let r = i32::from(preview.pixels[row_m + x + 1]);
+            let bl = i32::from(preview.pixels[row_b + x - 1]);
+            let b = i32::from(preview.pixels[row_b + x]);
+            let br = i32::from(preview.pixels[row_b + x + 1]);
+
+            let gx = -tl + tr - 2 * l + 2 * r - bl + br;
+            let gy = -tl - 2 * t - tr + bl + 2 * b + br;
+            let mag = (((gx * gx + gy * gy) as f64).sqrt() * 0.25).round() as usize;
+            hist[mag.min(511)] += 1;
+            total_samples += 1;
+        }
+    }
+
+    let p95_sobel = if total_samples == 0 {
+        0.0
+    } else {
+        let target = ((total_samples * 95).div_ceil(100)).max(1);
+        let mut cumulative = 0u64;
+        let mut found = 0usize;
+        for (bin, &count) in hist.iter().enumerate() {
+            cumulative += u64::from(count);
+            if cumulative >= target {
+                found = bin;
+                break;
+            }
+        }
+        found as f64
+    };
+
+    (best_tile_sharpness, p95_sobel)
+}
+
 fn laplacian_variance_rect(
     pixels: &[u8],
     stride_width: u32,

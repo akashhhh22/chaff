@@ -278,8 +278,23 @@ fn req_dup_001_blake3_exact_duplicate_prefers_camera_over_whatsapp() {
 fn req_dup_002_bktree_popcnt_clusters_recompressed_near_duplicates() {
     let config = ChaffConfig::default();
 
-    // Original 640x480 lossless PNG in DCIM/Camera
-    let orig_rgb = synth_natural_scene(640, 480);
+    // Original 640x480 lossless PNG in DCIM/Camera (asymmetric sky/hill/building scene with stable DCT signs)
+    let mut orig_rgb = RgbImage::new(640, 480);
+    for y in 0..480u32 {
+        let fy = f64::from(y) / 480.0;
+        for x in 0..640u32 {
+            let fx = f64::from(x) / 640.0;
+            let hill = 0.45 + 0.14 * (fx * 3.1 + 0.4).sin() - 0.08 * (fx * 5.7).cos();
+            let (r, g, b) = if fy < hill {
+                (90.0 + fx * 60.0, 145.0 + fy * 70.0, 215.0 - fx * 30.0)
+            } else if fx > 0.28 && fx < 0.68 && fy > 0.36 && fy < 0.80 {
+                (175.0 - (fy - 0.36) * 80.0, 125.0 + (fx - 0.28) * 60.0, 82.0)
+            } else {
+                (55.0 + fx * 45.0, 95.0 + fy * 55.0, 48.0 + fx * 30.0)
+            };
+            orig_rgb.put_pixel(x, y, Rgb([r as u8, g as u8, b as u8]));
+        }
+    }
     let orig_png_bytes = encode_png_in_memory(&orig_rgb);
     let orig_dyn = image::load_from_memory(&orig_png_bytes).unwrap();
     let orig_hash = compute_perceptual_hash(&orig_dyn).unwrap();
@@ -690,6 +705,118 @@ fn step6_burst_weights_60_25_15_and_winner_reason() {
     let s2 = res_only.composite_score(100.0, 2000);
     assert!((s1 - 0.925).abs() < 1e-6, "expected 0.925, got {s1}");
     assert!((s2 - 0.55).abs() < 1e-6, "expected 0.55, got {s2}");
+}
+
+// ===========================================================================
+// Ultra-Strict Anchor Near-Duplicate Tests (`REQ-DUP-002`)
+// ===========================================================================
+
+#[test]
+fn strict_near_dup_defaults_and_rejects_dhash_6_notebook_pages() {
+    let config = ChaffConfig::default();
+    assert_eq!(config.near_dup_max_dhash_distance, 3);
+    assert_eq!(config.near_dup_max_phash_distance, 4);
+    assert!((config.near_dup_max_aspect_delta - 0.04).abs() < 1e-6);
+    assert!((config.near_dup_max_luma_delta - 12.0).abs() < 1e-6);
+
+    let bytes = encode_jpeg_in_memory(&synth_natural_scene(320, 240), 90);
+    let page_a = make_item(
+        "DCIM/Camera/notebook_page_1.jpg",
+        &bytes,
+        (320, 240),
+        1_800_050_000,
+        Some(camera_exif(1_800_050_000)),
+        PerceptualHash::new(0, 0),
+    );
+    // dHash distance == 6 (would have matched old threshold 8!), pHash == 2
+    let page_b = make_item(
+        "DCIM/Camera/notebook_page_2.jpg",
+        &bytes,
+        (320, 240),
+        1_800_050_010,
+        Some(camera_exif(1_800_050_010)),
+        PerceptualHash::new((1u64 << 6) - 1, 0b11),
+    );
+
+    let mut luma = BTreeMap::new();
+    luma.insert(page_a.id, 185.0);
+    luma.insert(page_b.id, 184.0);
+
+    let mut items = vec![page_a, page_b];
+    let clusters =
+        chaff_core::cluster_near_duplicates_with_luma(&mut items, &luma, &config);
+    assert!(
+        clusters.is_empty(),
+        "two different notebook pages with dHash=6 MUST NOT cluster"
+    );
+}
+
+#[test]
+fn strict_near_dup_clusters_recompressed_copy_and_blocks_drift_aspect_luma() {
+    let config = ChaffConfig::default();
+    let bytes = encode_jpeg_in_memory(&synth_natural_scene(640, 480), 90);
+
+    // Canonical anchor A
+    let anchor = make_item(
+        "DCIM/Camera/orig.png",
+        &bytes,
+        (640, 480),
+        1_800_060_000,
+        Some(camera_exif(1_800_060_000)),
+        PerceptualHash::new(0, 0),
+    );
+    // Valid recompressed WhatsApp copy B: dHash=3, pHash=4, identical aspect 4:3, luma delta=6.0 -> MUST cluster!
+    let wa_copy = make_item(
+        "WhatsApp Images/IMG-WA01.jpg",
+        &bytes,
+        (400, 300),
+        1_800_060_010,
+        None,
+        PerceptualHash::new(0b111, 0b1111),
+    );
+    // Drift candidate C: matches B (d=3, p=4) but NOT anchor A (d=6, p=8) -> MUST NOT chain via A->B->C!
+    let drift = make_item(
+        "WhatsApp Images/IMG-WA02.jpg",
+        &bytes,
+        (400, 300),
+        1_800_060_020,
+        None,
+        PerceptualHash::new(0b11_1111, 0b1111_1111),
+    );
+    // Wrong aspect ratio (1:1 vs 4:3) -> MUST NOT cluster!
+    let cropped = make_item(
+        "WhatsApp Images/IMG-CROPPED.jpg",
+        &bytes,
+        (480, 480),
+        1_800_060_030,
+        None,
+        PerceptualHash::new(0, 0),
+    );
+    // Different mean luma (delta 18.0 > 12.0) -> MUST NOT cluster!
+    let dark_variant = make_item(
+        "WhatsApp Images/IMG-DARK.jpg",
+        &bytes,
+        (400, 300),
+        1_800_060_040,
+        None,
+        PerceptualHash::new(0, 0),
+    );
+
+    let anchor_id = anchor.id;
+    let wa_id = wa_copy.id;
+    let mut luma = BTreeMap::new();
+    luma.insert(anchor.id, 130.0);
+    luma.insert(wa_copy.id, 124.0);
+    luma.insert(drift.id, 124.0);
+    luma.insert(cropped.id, 130.0);
+    luma.insert(dark_variant.id, 112.0);
+
+    let mut items = vec![wa_copy, drift, cropped, dark_variant, anchor];
+    let clusters =
+        chaff_core::cluster_near_duplicates_with_luma(&mut items, &luma, &config);
+    assert_eq!(clusters.len(), 1, "only (anchor, wa_copy) may cluster");
+    assert_eq!(clusters[0].winner_id, anchor_id);
+    assert_eq!(clusters[0].duplicate_ids, vec![wa_id]);
 }
 
 #[test]

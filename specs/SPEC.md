@@ -119,11 +119,16 @@ All two-phase workflow payloads MUST be serializable (`serde`) and deterministic
    4. Lexicographically smallest canonical path (for 100% determinism).
 5. Schedule all remaining cluster members for `ActionKind::TrashDuplicate` with `ConfidenceScore(100)`.
 
-### `REQ-DUP-002` — Vectorized/POPCNT Near-Duplicate (`dHash`/`pHash`) BK-Tree Clustering
-1. Index items' 64-bit `PerceptualHash` values in a metric BK-Tree using Hamming distance (triangle inequality `d(x, z) <= d(x, y) + d(y, z)`).
-2. Leaf/bucket Hamming probes operate over contiguous `u64` slices using XOR + `u64::count_ones()` so LLVM emits hardware `POPCNT` / SIMD auto-vectorized loops without `unsafe` platform intrinsics or C dependencies.
-3. Two distinct items link as near-duplicates when `dhash_distance <= max_dhash_dist` (default `8`) AND `phash_distance <= max_phash_dist` (default `10`), capturing re-compressed, resized, or WhatsApp-transcoded copies of the same photo.
-4. Connected near-duplicate clusters elect one `CanonicalOriginal` preferring highest pixel resolution (`width * height`), then `FolderOrigin` priority (`Camera` over `WhatsApp`), then largest byte size / sharpest score.
+### `REQ-DUP-002` — Ultra-Strict Anchor Near-Duplicate Clustering (`dHash`/`pHash`)
+Core safety invariant: **"If unsure, keep both."**
+1. Sort candidate items deterministically by survivor priority (highest pixel resolution, `FolderOrigin` priority, optical `CameraExif`, largest `byte_size`, oldest timestamp, shortest path) so the canonical original acts as the cluster anchor.
+2. Replace transitive `UnionFind` chaining with **anchor-based grouping**: every member of a cluster MUST directly match the cluster anchor (no `A -> B -> C` drift).
+3. Two items match ONLY when ALL four strict gates hold simultaneously:
+   - `dhash_distance <= 3` (`near_dup_max_dhash_distance = 3` out of 64 bits);
+   - `phash_distance <= 4` (`near_dup_max_phash_distance = 4` out of 64 bits);
+   - Aspect ratio match: `|ratio_a - ratio_b| <= 0.04` (`near_dup_max_aspect_delta = 0.04`);
+   - Mean luminance match: `|mean_luma_a - mean_luma_b| <= 12.0` (`near_dup_max_luma_delta = 12.0`, when luminance stats are supplied).
+4. Each cluster attaches `ProtectionLock::CameraOriginalProtected` to its anchor winner and marks unlocked direct matches as near-duplicates.
 
 ### `REQ-DUP-003` — Burst "Best-Shot" Judge
 1. **Timestamp Precedence**: Determine each frame's capture timestamp strictly in order:
@@ -153,10 +158,19 @@ Flag severe flash blowout / sensor saturation as `ActionKind::TrashDefect(Defect
 - Clipped highlight pixel fraction (`luma >= 248`) is `>= 0.80` (80% of frame), AND
 - Structural Laplacian edge variance is below `min_blown_edge_variance` (confirming washed-out detail loss rather than a high-contrast line-art diagram or document scan).
 
-### `REQ-BLUR-003` — Blurry Camera Shot Detection
-Flag motion-blurred or out-of-focus photos (`FolderOrigin::Camera` or items with optical `CameraExif`) as `ActionKind::TrashDefect(DefectKind::Blurry)` when:
-- Global 3x3 Laplacian variance `< global_blur_threshold` (default `35.0` on normalized `256px` max-edge grayscale preview), AND
-- Center-crop (inner 50%) 3x3 Laplacian variance `< center_blur_threshold` (default `45.0`), preventing false positives on intentional shallow-DOF portrait/macro shots with sharp centered subjects and smooth bokeh backgrounds.
+### `REQ-BLUR-003` — 3×3 Max-Tile Blurry Camera Shot Detection
+Designed for zero false positives on bokeh portraits, rule-of-thirds subjects, and naturally smooth scenes (blue skies, fog, blank walls):
+1. Split the normalized `256px` max-edge grayscale preview into a **3×3 grid (9 tiles)** and compute:
+   - `best_tile_sharpness`: maximum 3×3 discrete Laplacian variance across all 9 tiles;
+   - `global_sharpness`: full-frame 3×3 discrete Laplacian variance;
+   - `p95_sobel_gradient`: 95th-percentile normalized 3×3 Sobel gradient magnitude across interior pixels.
+2. **In-focus keeper guard**: if ANY tile is crisp (`best_tile_sharpness >= 55.0` OR `p95_sobel_gradient >= 42.0`), KEEP the photo.
+3. **Smooth-scene guard**: if `luma_std_dev < 18.0` (e.g., clear blue sky, fog, minimalist wall), KEEP the photo.
+4. Flag `ClutterKind::Blurry` on camera captures (`FolderOrigin::Camera` or optical `CameraExif`) ONLY when ALL four conditions hold:
+   - `best_tile_sharpness < 40.0`, AND
+   - `global_sharpness < 22.0`, AND
+   - `p95_sobel_gradient < 32.0`, AND
+   - `luma_std_dev >= 18.0`.
 
 ### `REQ-SHOT-001` — Screenshot Identification
 Classify an item as a screenshot (`is_screenshot == true`) when:

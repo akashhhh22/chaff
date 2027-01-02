@@ -13,6 +13,10 @@ pub struct ChaffConfig {
     pub near_dup_max_dhash_distance: u32,
     /// Maximum `pHash` Hamming distance for near-duplicates (`REQ-DUP-002`).
     pub near_dup_max_phash_distance: u32,
+    /// Maximum aspect ratio difference (`|w1/h1 - w2/h2|`) for near-duplicates (`REQ-DUP-002`).
+    pub near_dup_max_aspect_delta: f64,
+    /// Maximum mean luminance difference (`|mean1 - mean2|`) for near-duplicates (`REQ-DUP-002`).
+    pub near_dup_max_luma_delta: f64,
     /// Maximum adjacent capture timestamp gap in seconds for camera bursts (`REQ-DUP-003`).
     pub burst_window_secs: u64,
     /// Maximum total burst span (`last_ts - first_ts`) in seconds (`REQ-DUP-003`).
@@ -35,10 +39,20 @@ pub struct ChaffConfig {
     pub overexposed_min_mean_luma: f32,
     /// Maximum grayscale standard deviation for washed-out flash blowout (`REQ-BLUR-002`).
     pub overexposed_max_std_dev: f32,
-    /// Minimum global 3x3 Laplacian variance for sharp camera photos (`REQ-BLUR-003`).
+    /// Maximum global 3x3 Laplacian variance for blurry camera photos (`REQ-BLUR-003`).
     pub blur_global_laplacian_min: f32,
-    /// Minimum center-crop 3x3 Laplacian variance for sharp subjects (`REQ-BLUR-003`).
+    /// Minimum center-crop 3x3 Laplacian variance retained for legacy config compatibility (`REQ-BLUR-003`).
     pub blur_center_laplacian_min: f32,
+    /// Best-tile (max of 3x3 grid) Laplacian variance below which all tiles are soft (`REQ-BLUR-003`).
+    pub blur_best_tile_laplacian_min: f32,
+    /// Best-tile Laplacian variance at or above which a tile is decisively crisp (keeper) (`REQ-BLUR-003`).
+    pub blur_best_tile_crisp_min: f32,
+    /// 95th-percentile Sobel gradient magnitude below which edges are soft (`REQ-BLUR-003`).
+    pub blur_p95_sobel_min: f32,
+    /// 95th-percentile Sobel gradient magnitude at or above which the photo is crisp (keeper) (`REQ-BLUR-003`).
+    pub blur_p95_sobel_crisp_min: f32,
+    /// Minimum grayscale std dev required so smooth skies/fog/walls are never flagged blurry (`REQ-BLUR-003`).
+    pub blur_min_luma_std_dev: f32,
     /// Minimum tall portrait aspect ratio (`height / width`) for heuristic screenshot detection (`REQ-SHOT-001`).
     pub screenshot_min_aspect_ratio: f32,
     /// Minimum flat adjacent UI pixel ratio (`0.0..=1.0`) for heuristic screenshot detection (`REQ-SHOT-001`).
@@ -123,8 +137,10 @@ impl Default for ChaffConfig {
     fn default() -> Self {
         Self {
             preview_max_edge: 256,
-            near_dup_max_dhash_distance: 8,
-            near_dup_max_phash_distance: 10,
+            near_dup_max_dhash_distance: 3,
+            near_dup_max_phash_distance: 4,
+            near_dup_max_aspect_delta: 0.04,
+            near_dup_max_luma_delta: 12.0,
             burst_window_secs: 8,
             burst_max_span_secs: 30,
             burst_max_dhash_distance: 10,
@@ -136,8 +152,13 @@ impl Default for ChaffConfig {
             overexposed_min_clipped_ratio: 0.80,
             overexposed_min_mean_luma: 238.0,
             overexposed_max_std_dev: 18.0,
-            blur_global_laplacian_min: 35.0,
+            blur_global_laplacian_min: 22.0,
             blur_center_laplacian_min: 45.0,
+            blur_best_tile_laplacian_min: 40.0,
+            blur_best_tile_crisp_min: 55.0,
+            blur_p95_sobel_min: 32.0,
+            blur_p95_sobel_crisp_min: 42.0,
+            blur_min_luma_std_dev: 18.0,
             screenshot_min_aspect_ratio: 1.9,
             screenshot_min_flat_ui_ratio: 0.55,
             screenshot_ttl_hours: 24,

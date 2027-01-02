@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use image::{DynamicImage, GenericImageView};
 use serde::{Deserialize, Serialize};
 
-use crate::bktree::BkTree;
 use crate::config::ChaffConfig;
 use crate::error::ChaffError;
 use crate::hash::{
@@ -18,50 +17,6 @@ use crate::model::{
     ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
     MediaItem, PerceptualHash, ProtectionLock,
 };
-
-/// Disjoint-set (Union-Find) for connected-component clustering (`REQ-DUP-002..003`).
-struct UnionFind {
-    parent: Vec<usize>,
-    rank: Vec<u8>,
-}
-
-impl UnionFind {
-    fn new(size: usize) -> Self {
-        Self {
-            parent: (0..size).collect(),
-            rank: vec![0; size],
-        }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        let mut root = x;
-        while self.parent[root] != root {
-            root = self.parent[root];
-        }
-        while self.parent[x] != root {
-            let next = self.parent[x];
-            self.parent[x] = root;
-            x = next;
-        }
-        root
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra == rb {
-            return;
-        }
-        match self.rank[ra].cmp(&self.rank[rb]) {
-            Ordering::Less => self.parent[ra] = rb,
-            Ordering::Greater => self.parent[rb] = ra,
-            Ordering::Equal => {
-                self.parent[rb] = ra;
-                self.rank[ra] = self.rank[ra].saturating_add(1);
-            }
-        }
-    }
-}
 
 /// Elected survivor and disposable/protected non-winners for an exact or near-duplicate group
 /// (`REQ-DUP-001`, `REQ-DUP-002`).
@@ -303,57 +258,74 @@ pub fn cluster_exact_duplicates(items: &mut [MediaItem]) -> Vec<DuplicateCluster
     clusters
 }
 
-/// Clusters near-duplicates using a `PerceptualHash` [`BkTree`] and connected-component
-/// grouping so each item belongs to at most one cluster, attaching `ProtectionLock::CameraOriginalProtected`
-/// to each cluster's highest-resolution / highest-origin winner (`REQ-DUP-002`).
-pub fn cluster_near_duplicates(
+fn aspect_ratio_matches(a: &MediaItem, b: &MediaItem, max_delta: f64) -> bool {
+    if a.dimensions.0 == 0 || a.dimensions.1 == 0 || b.dimensions.0 == 0 || b.dimensions.1 == 0 {
+        return false;
+    }
+    let ra = f64::from(a.dimensions.0) / f64::from(a.dimensions.1);
+    let rb = f64::from(b.dimensions.0) / f64::from(b.dimensions.1);
+    (ra - rb).abs() <= max_delta
+}
+
+/// Clusters near-duplicates using strict anchor-based grouping (NO transitive `UnionFind` chaining):
+/// every member must directly match its canonical anchor on ALL gates (`dHash <= near_dup_max_dhash_distance`,
+/// `pHash <= near_dup_max_phash_distance`, `|ratio_a - ratio_b| <= near_dup_max_aspect_delta`, and
+/// `|mean_luma_a - mean_luma_b| <= near_dup_max_luma_delta` when both luma values are supplied)
+/// (`REQ-DUP-002`).
+pub fn cluster_near_duplicates_with_luma(
     items: &mut [MediaItem],
+    mean_luma_by_id: &BTreeMap<MediaId, f64>,
     config: &ChaffConfig,
 ) -> Vec<DuplicateCluster> {
     if items.len() < 2 {
         return Vec::new();
     }
 
-    // Chebyshev metric max(dhash_dist, phash_dist) satisfies all metric axioms on PerceptualHash.
-    let mut tree: BkTree<PerceptualHash, usize> =
-        BkTree::new(|a: &PerceptualHash, b: &PerceptualHash| {
-            a.dhash_distance(b).max(a.phash_distance(b))
-        });
-    let radius = config
-        .near_dup_max_dhash_distance
-        .max(config.near_dup_max_phash_distance);
+    // Order candidates so the highest-resolution / highest-origin canonical original anchors each group.
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&ia, &ib| cmp_near_survivor(&items[ia], &items[ib]));
 
-    let mut uf = UnionFind::new(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        for hit in tree.search_within(&item.perceptual_hash, radius) {
-            let other_idx = *hit.value;
-            let d_dist = item
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for idx in order {
+        let candidate = &items[idx];
+        let cand_luma = mean_luma_by_id.get(&candidate.id).copied();
+
+        let mut joined = false;
+        for group in &mut groups {
+            let anchor = &items[group[0]];
+            let d_dist = candidate
                 .perceptual_hash
-                .dhash_distance(&items[other_idx].perceptual_hash);
-            let p_dist = item
+                .dhash_distance(&anchor.perceptual_hash);
+            let p_dist = candidate
                 .perceptual_hash
-                .phash_distance(&items[other_idx].perceptual_hash);
+                .phash_distance(&anchor.perceptual_hash);
+            let aspect_ok = aspect_ratio_matches(candidate, anchor, config.near_dup_max_aspect_delta);
+            let luma_ok = match (cand_luma, mean_luma_by_id.get(&anchor.id).copied()) {
+                (Some(la), Some(lb)) => (la - lb).abs() <= config.near_dup_max_luma_delta,
+                _ => true,
+            };
+
             if d_dist <= config.near_dup_max_dhash_distance
                 && p_dist <= config.near_dup_max_phash_distance
+                && aspect_ok
+                && luma_ok
             {
-                uf.union(idx, other_idx);
+                group.push(idx);
+                joined = true;
+                break;
             }
         }
-        tree.insert(item.perceptual_hash, idx);
-    }
 
-    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for idx in 0..items.len() {
-        let root = uf.find(idx);
-        components.entry(root).or_default().push(idx);
+        if !joined {
+            groups.push(vec![idx]);
+        }
     }
 
     let mut clusters = Vec::new();
-    for mut group in components.into_values() {
+    for group in groups {
         if group.len() < 2 {
             continue;
         }
-        group.sort_by(|&ia, &ib| cmp_near_survivor(&items[ia], &items[ib]));
         let winner_idx = group[0];
         items[winner_idx].add_protection_lock(ProtectionLock::CameraOriginalProtected);
         let winner_id = items[winner_idx].id;
@@ -377,6 +349,14 @@ pub fn cluster_near_duplicates(
 
     clusters.sort_by_key(|c| c.winner_id);
     clusters
+}
+
+/// Convenience wrapper for [`cluster_near_duplicates_with_luma`] when mean luminance maps are omitted.
+pub fn cluster_near_duplicates(
+    items: &mut [MediaItem],
+    config: &ChaffConfig,
+) -> Vec<DuplicateCluster> {
+    cluster_near_duplicates_with_luma(items, &BTreeMap::new(), config)
 }
 
 fn build_winner_reason(winner: &QualityScore, runner_up: Option<&QualityScore>) -> String {

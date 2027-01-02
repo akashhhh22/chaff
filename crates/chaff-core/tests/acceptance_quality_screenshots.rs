@@ -518,6 +518,111 @@ fn req_blur_003_blurry_camera_shot_detected_while_bokeh_subject_preserved() {
     assert_eq!(plan.actions()[0].clutter(), ClutterKind::Blurry);
 }
 
+// ===========================================================================
+// 3x3 Max-Tile Blurry Detection Regression Tests (`REQ-BLUR-003`)
+// ===========================================================================
+
+#[test]
+fn blur_3x3_off_center_bokeh_subject_is_kept() {
+    let config = ChaffConfig::default();
+
+    // Blurry soft background across 8 of 9 tiles, crisp high-contrast subject in top-right tile ONLY.
+    let mut img = synth_box_blur(&synth_center_sharp_bokeh(768, 768), 14);
+    for y in 40u32..200 {
+        for x in 540u32..720 {
+            let v = if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                235
+            } else {
+                25
+            };
+            img.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+    let dyn_img = DynamicImage::ImageRgb8(img.clone());
+    let jpeg = encode_jpeg(&img, 92);
+    let item = build_item_from_encoded(
+        "DCIM/Camera/rule_of_thirds_bokeh.jpg",
+        &jpeg,
+        &dyn_img,
+        1_800_020_000,
+        None,
+    );
+    let stats = compute_luma_stats(&dyn_img, config.preview_max_edge).unwrap();
+    assert!(
+        stats.best_tile_sharpness >= 55.0 || stats.p95_sobel_gradient >= 42.0,
+        "off-center sharp tile must report crisp metrics: best_tile={}, p95_sobel={}",
+        stats.best_tile_sharpness,
+        stats.p95_sobel_gradient
+    );
+    assert_eq!(classify_quality_defect(&item, &stats, &config), None);
+}
+
+#[test]
+fn blur_3x3_smooth_gradient_sky_is_kept() {
+    let config = ChaffConfig::default();
+
+    // Smooth blue sky gradient with zero harsh focus edges (luma_std_dev < 18.0).
+    let mut img = RgbImage::new(640, 480);
+    for y in 0..480u32 {
+        let t = f64::from(y) / 480.0;
+        let r = (120.0 + t * 42.0) as u8;
+        let g = (158.0 + t * 40.0) as u8;
+        let b = (210.0 + t * 25.0) as u8;
+        for x in 0..640u32 {
+            img.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    let dyn_img = DynamicImage::ImageRgb8(img.clone());
+    let jpeg = encode_jpeg(&img, 92);
+    let item = build_item_from_encoded(
+        "DCIM/Camera/clear_sky.jpg",
+        &jpeg,
+        &dyn_img,
+        1_800_020_010,
+        None,
+    );
+    let stats = compute_luma_stats(&dyn_img, config.preview_max_edge).unwrap();
+    assert!(
+        stats.luma_std_dev < 18.0,
+        "expected smooth gradient sky luma_std_dev < 18, got {}",
+        stats.luma_std_dev
+    );
+    assert_eq!(classify_quality_defect(&item, &stats, &config), None);
+}
+
+#[test]
+fn blur_3x3_uniformly_out_of_focus_camera_photo_is_flagged() {
+    let config = ChaffConfig::default();
+
+    // High-contrast scene heavily blurred across all 9 tiles (luma_std_dev >= 18.0, all tiles soft).
+    let mut sharp = RgbImage::new(640, 480);
+    for y in 0..480u32 {
+        for x in 0..640u32 {
+            let block = ((x / 160) + (y / 120)).is_multiple_of(2);
+            let c = if block { Rgb([210, 185, 160]) } else { Rgb([55, 70, 95]) };
+            sharp.put_pixel(x, y, c);
+        }
+    }
+    let out_of_focus = synth_box_blur(&sharp, 18);
+    let dyn_img = DynamicImage::ImageRgb8(out_of_focus.clone());
+    let jpeg = encode_jpeg(&out_of_focus, 90);
+    let item = build_item_from_encoded(
+        "DCIM/Camera/out_of_focus.jpg",
+        &jpeg,
+        &dyn_img,
+        1_800_020_020,
+        None,
+    );
+    let stats = compute_luma_stats(&dyn_img, config.preview_max_edge).unwrap();
+    assert!(stats.luma_std_dev >= 18.0, "std_dev={}", stats.luma_std_dev);
+    assert!(stats.best_tile_sharpness < 40.0, "best_tile={}", stats.best_tile_sharpness);
+    assert!(stats.global_sharpness < 22.0, "global={}", stats.global_sharpness);
+    assert!(stats.p95_sobel_gradient < 32.0, "p95_sobel={}", stats.p95_sobel_gradient);
+
+    let verdict = classify_quality_defect(&item, &stats, &config);
+    assert_eq!(verdict.map(|(k, _)| k), Some(ClutterKind::Blurry));
+}
+
 /// REQ-SHOT-001: Screenshot without optical EXIF is identified while real camera photo with EXIF is not.
 #[test]
 fn req_shot_001_screenshot_classified_vs_real_camera_photo() {

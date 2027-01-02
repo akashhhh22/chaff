@@ -908,8 +908,10 @@ fn edge_action_plan_reclaimable_byte_totals_and_validation() {
 fn edge_chaff_config_defaults_match_spec() {
     let cfg = ChaffConfig::default();
     assert_eq!(cfg.preview_max_edge, 256);
-    assert_eq!(cfg.near_dup_max_dhash_distance, 8);
-    assert_eq!(cfg.near_dup_max_phash_distance, 10);
+    assert_eq!(cfg.near_dup_max_dhash_distance, 3);
+    assert_eq!(cfg.near_dup_max_phash_distance, 4);
+    assert!((cfg.near_dup_max_aspect_delta - 0.04).abs() < 1e-6);
+    assert!((cfg.near_dup_max_luma_delta - 12.0).abs() < 1e-6);
     assert_eq!(cfg.burst_window_secs, 8);
     assert_eq!(cfg.burst_max_span_secs, 30);
     assert_eq!(cfg.burst_max_dhash_distance, 10);
