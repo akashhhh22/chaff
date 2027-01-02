@@ -1305,3 +1305,100 @@ fn step3_ingest_chunk_to_cache_batches_disk_flushes_until_flush_true() {
     .unwrap();
     assert!(cancel_flush.ok);
 }
+
+/// Step 5: `ScanGalleryData` exposes dedicated `social_items` separated from `Memes`, classifies
+/// `Sent` and `RepeatedForward` sub-groups, keeps lossless string `media_id`, and NEVER includes
+/// `DCIM/Camera` originals (`REQ-SOC-001..003`).
+#[test]
+fn step5_ffi_social_items_separated_from_memes_and_excludes_camera() {
+    let sandbox = FfiSandbox::new("step5_social_ffi");
+    let now_secs = 1_800_700_000u64;
+
+    let meme_bytes = synth_meme_png(480, 480);
+    let cam_bytes = encode_stored_png(400, 300, |x, y| {
+        [
+            ((x * 120) / 400) as u8,
+            (90 + (y * 100) / 300) as u8,
+            (180 + (x * 60) / 400) as u8,
+        ]
+    });
+
+    let wa_recv = sandbox.write_with_mtime("WhatsApp Images/IMG-20261231-WA0101.png", &meme_bytes, now_secs - 500);
+    let wa_sent = sandbox.write_with_mtime("WhatsApp Images/Sent/IMG-20261231-WA0102.png", &meme_bytes, now_secs - 400);
+    let ig_pic = sandbox.write_with_mtime("Pictures/Instagram/post_01.png", &cam_bytes, now_secs - 300);
+    let camera_orig = sandbox.write_with_mtime("DCIM/Camera/IMG-20261231-WA9999.png", &cam_bytes, now_secs - 200);
+
+    let req = ScanRequest {
+        entries: vec![
+            AndroidMediaEntry {
+                path: wa_recv.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/5001".to_owned(),
+                size_bytes: Some(meme_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 500),
+                needs_exact_hash: Some(true),
+            },
+            AndroidMediaEntry {
+                path: wa_sent.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/5002".to_owned(),
+                size_bytes: Some(meme_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 400),
+                needs_exact_hash: Some(true),
+            },
+            AndroidMediaEntry {
+                path: ig_pic.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/5003".to_owned(),
+                size_bytes: Some(cam_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 300),
+                needs_exact_hash: Some(true),
+            },
+            AndroidMediaEntry {
+                path: camera_orig.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/5004".to_owned(),
+                size_bytes: Some(cam_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 200),
+                needs_exact_hash: Some(true),
+            },
+        ],
+        now_epoch_secs: Some(now_secs),
+        ..ScanRequest::default()
+    };
+
+    let raw = scan_gallery_json(&serde_json::to_string(&req).unwrap());
+    let resp: FfiResponse<ScanResponseDto> = serde_json::from_str(&raw).unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let data = resp.data.unwrap();
+
+    // Camera original MUST NEVER appear in social_items
+    assert!(
+        data.social_items.iter().all(|s| !s.path.contains("DCIM/Camera") && !s.path.contains("DCIM\\Camera")),
+        "DCIM/Camera original leaked into social_items: {:?}",
+        data.social_items
+    );
+    assert_eq!(data.report.social_items, 3);
+    assert_eq!(data.social_items.len(), 3);
+
+    let recv = data
+        .social_items
+        .iter()
+        .find(|s| s.content_uri.as_deref() == Some("content://media/external/images/media/5001"))
+        .unwrap();
+    assert_eq!(recv.app, chaff_core::SocialApp::WhatsApp);
+    assert_eq!(recv.sub_group, chaff_core::SocialSubGroup::RepeatedForward);
+    assert!(recv.is_duplicate_or_forward);
+    assert!(recv.duplicate_badge.is_some());
+
+    let sent = data
+        .social_items
+        .iter()
+        .find(|s| s.content_uri.as_deref() == Some("content://media/external/images/media/5002"))
+        .unwrap();
+    assert_eq!(sent.app, chaff_core::SocialApp::WhatsApp);
+    assert_eq!(sent.sub_group, chaff_core::SocialSubGroup::Sent);
+
+    let ig = data
+        .social_items
+        .iter()
+        .find(|s| s.content_uri.as_deref() == Some("content://media/external/images/media/5003"))
+        .unwrap();
+    assert_eq!(ig.app, chaff_core::SocialApp::Instagram);
+}

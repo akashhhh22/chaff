@@ -61,10 +61,12 @@ impl FolderOrigin {
             }
         }
 
-        let mut saw_camera_or_dcim = false;
+        let mut saw_camera = false;
+        let mut saw_dcim = false;
+        let mut saw_social_folder = false;
         let mut saw_downloads = false;
 
-        for component in path.components() {
+        for component in path.parent().into_iter().flat_map(Path::components) {
             let Component::Normal(os_seg) = component else {
                 continue;
             };
@@ -81,14 +83,20 @@ impl FolderOrigin {
             if seg == "download" || seg == "downloads" {
                 saw_downloads = true;
             }
-            if seg == "camera" || seg == "dcim" {
-                saw_camera_or_dcim = true;
+            if seg == "camera" {
+                saw_camera = true;
+            }
+            if seg == "dcim" {
+                saw_dcim = true;
+            }
+            if crate::social::is_social_folder_segment(&seg) {
+                saw_social_folder = true;
             }
         }
 
         if saw_downloads {
             Self::Downloads
-        } else if saw_camera_or_dcim {
+        } else if saw_camera || (saw_dcim && !saw_social_folder) {
             Self::Camera
         } else {
             Self::Other

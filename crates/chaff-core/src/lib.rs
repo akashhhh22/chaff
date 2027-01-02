@@ -13,6 +13,7 @@ pub mod model;
 pub mod quality;
 pub mod scanner;
 pub mod screenshot;
+pub mod social;
 
 pub use bktree::{BkMatch, BkTree};
 pub use cluster::{
@@ -53,6 +54,7 @@ pub use screenshot::{
     compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot,
     sweep_expired_screenshots,
 };
+pub use social::{SocialApp, SocialClassification, SocialSubGroup, classify_social};
 
 /// Workspace version marker.
 pub const WORKSPACE_READY: bool = true;

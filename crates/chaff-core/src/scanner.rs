@@ -35,6 +35,7 @@ use crate::quality::{LumaStats, classify_quality_defect, compute_luma_stats_from
 use crate::screenshot::{
     compute_flat_ui_ratio_from_preview, evaluate_screenshot_expiration, is_screenshot,
 };
+use crate::social::{SocialClassification, classify_social};
 
 const TRASH_DIR_NAME: &str = ".chaff-trash";
 const MAX_INGEST_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -110,6 +111,8 @@ pub struct ScanReport {
     pub blurry: usize,
     pub expired_screenshots: usize,
     pub ghost_diet_candidates: usize,
+    #[serde(default)]
+    pub social_items: usize,
     pub total_planned_actions: usize,
     pub total_reclaimable_bytes: u64,
     pub warnings_count: usize,
@@ -120,6 +123,8 @@ pub struct ScanReport {
 pub struct ScanResult {
     pub items: Vec<MediaItem>,
     pub meme_assessments: BTreeMap<MediaId, MemeAssessment>,
+    #[serde(default)]
+    pub social_classifications: BTreeMap<MediaId, SocialClassification>,
     pub content_uris: BTreeMap<MediaId, String>,
     pub report: ScanReport,
     pub plan: ActionPlan,
@@ -812,11 +817,23 @@ pub fn finalize_ingested_records(
         }
     }
 
-    let report = build_scan_report(&items, &plan, warnings.len());
+    let mut social_classifications = BTreeMap::new();
+    for item in &items {
+        let ratio = flat_ui_by_id.get(&item.id).copied();
+        let is_shot = is_screenshot(item, ratio, config);
+        let is_repeated_forward = forward_counts.get(&item.id).copied().unwrap_or(1) > 1;
+        if let Some(cls) = classify_social(item, is_repeated_forward, is_shot) {
+            social_classifications.insert(item.id, cls);
+        }
+    }
+
+    let mut report = build_scan_report(&items, &plan, warnings.len());
+    report.social_items = social_classifications.len();
 
     Ok(ScanResult {
         items,
         meme_assessments: meme_by_id,
+        social_classifications,
         content_uris,
         report,
         plan,

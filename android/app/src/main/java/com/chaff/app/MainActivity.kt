@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -82,6 +83,9 @@ import com.chaff.app.model.ScanOptions
 import com.chaff.app.model.ScanProgressState
 import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.model.SmartBucket
+import com.chaff.app.model.SocialAppFilter
+import com.chaff.app.model.SocialCandidate
+import com.chaff.app.model.SocialSubGroupFilter
 import com.chaff.app.ui.ChaffIcons
 import com.chaff.app.ui.ChaffTheme
 import kotlinx.coroutines.CancellationException
@@ -143,7 +147,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
 
     var activeBucket by remember { mutableStateOf<SmartBucket?>(null) }
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var pendingTrashCandidates by remember { mutableStateOf<List<ActionCandidate>>(emptyList()) }
+    var pendingTrashUris by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
     var pendingDietCandidates by remember { mutableStateOf<List<ActionCandidate>>(emptyList()) }
 
     LaunchedEffect(Unit) {
@@ -203,21 +207,27 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     val trashIntentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult(),
     ) { result ->
-        val moved = pendingTrashCandidates
-        pendingTrashCandidates = emptyList()
+        val moved = pendingTrashUris
+        pendingTrashUris = emptyList()
         isApplyingAction = false
         if (result.resultCode == Activity.RESULT_OK && moved.isNotEmpty()) {
-            val movedUris = moved.map { it.contentUri }.toSet()
-            val reclaimed = moved.sumOf { it.reclaimableBytes }
+            val movedUris = moved.map { it.first }.toSet()
             val updatedSummary = summary?.let { prev ->
+                val removedPlanBytes = prev.byBucket.values
+                    .flatten()
+                    .filter { it.contentUri in movedUris }
+                    .sumOf { it.reclaimableBytes }
                 val updatedMap = prev.byBucket.mapValues { (_, list) ->
                     list.filterNot { it.contentUri in movedUris }
                 }
+                val updatedSocial = prev.socialItems.filterNot { it.contentUri in movedUris }
                 prev.copy(
-                    totalReclaimableBytes = (prev.totalReclaimableBytes - reclaimed).coerceAtLeast(0L),
+                    totalReclaimableBytes = (prev.totalReclaimableBytes - removedPlanBytes).coerceAtLeast(0L),
                     byBucket = updatedMap,
+                    socialItems = updatedSocial,
                 )
             }
+            val reclaimed = moved.sumOf { it.second }
             summary = updatedSummary
             if (updatedSummary != null) {
                 scope.launch {
@@ -312,8 +322,9 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 onScanClick = { triggerGalleryScan(options) },
                 onCancelScanClick = { cancelActiveScan() },
                 onOpenBucket = { bucket ->
-                    val candidates = summary?.byBucket?.get(bucket).orEmpty()
-                    if (candidates.isNotEmpty()) {
+                    val count = summary?.bucketCount(bucket) ?: 0
+                    val canOpenEmptySocial = bucket == SmartBucket.SOCIAL && summary != null
+                    if (count > 0 || canOpenEmptySocial) {
                         selectedUris = emptySet()
                         activeBucket = bucket
                     }
@@ -323,7 +334,48 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     }
 
     val currentBucket = activeBucket
-    if (currentBucket != null) {
+    if (currentBucket == SmartBucket.SOCIAL) {
+        val socialItems = summary?.socialItems.orEmpty()
+        SocialReviewSheet(
+            items = socialItems,
+            selectedUris = selectedUris,
+            isApplying = isApplyingAction,
+            repository = repository,
+            onToggleUri = { uri ->
+                val target = socialItems.firstOrNull { it.contentUri == uri }
+                if (target != null && !target.isProtected) {
+                    selectedUris = if (uri in selectedUris) selectedUris - uri else selectedUris + uri
+                }
+            },
+            onSetSelected = { uris ->
+                selectedUris = uris
+            },
+            onDismiss = {
+                if (!isApplyingAction) {
+                    activeBucket = null
+                }
+            },
+            onConfirmTrash = { chosen ->
+                if (chosen.isEmpty()) return@SocialReviewSheet
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            "Android 11+ (API 30) is required for MediaStore batch Trash requests.",
+                        )
+                    }
+                    return@SocialReviewSheet
+                }
+                val uris = chosen.map { Uri.parse(it.contentUri) }
+                isApplyingAction = true
+                pendingTrashUris = chosen.map { it.contentUri to it.byteSize }
+                val pendingIntent =
+                    MediaStore.createTrashRequest(context.contentResolver, uris, true)
+                trashIntentLauncher.launch(
+                    IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
+                )
+            },
+        )
+    } else if (currentBucket != null) {
         val candidates = summary?.byBucket?.get(currentBucket).orEmpty()
         BucketReviewSheet(
             bucket = currentBucket,
@@ -367,7 +419,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                         IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
                     )
                 } else {
-                    pendingTrashCandidates = chosen
+                    pendingTrashUris = chosen.map { it.contentUri to it.reclaimableBytes }
                     val pendingIntent =
                         MediaStore.createTrashRequest(context.contentResolver, uris, true)
                     trashIntentLauncher.launch(
@@ -641,6 +693,7 @@ private fun DashboardScreen(
                 bucket = bucket,
                 count = count,
                 reclaimableBytes = bytes,
+                forceEnabled = bucket == SmartBucket.SOCIAL && summary != null,
                 onClick = { onOpenBucket(bucket) },
             )
         }
@@ -825,9 +878,10 @@ private fun SmartBucketRow(
     bucket: SmartBucket,
     count: Int,
     reclaimableBytes: Long,
+    forceEnabled: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val enabled = count > 0
+    val enabled = count > 0 || forceEnabled
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -902,6 +956,428 @@ private fun SmartBucketRow(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SocialReviewSheet(
+    items: List<SocialCandidate>,
+    selectedUris: Set<String>,
+    isApplying: Boolean,
+    repository: GalleryRepository,
+    onToggleUri: (String) -> Unit,
+    onSetSelected: (Set<String>) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmTrash: (List<SocialCandidate>) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var activeApp by remember { mutableStateOf<SocialAppFilter?>(null) }
+    var activeSubGroup by remember { mutableStateOf<SocialSubGroupFilter?>(null) }
+    var showInaccessibleCard by remember { mutableStateOf(true) }
+
+    val appBuckets = remember(items) {
+        items.groupBy { it.app }
+            .entries
+            .sortedByDescending { entry -> entry.value.sumOf { it.byteSize } }
+            .map { (app, list) -> Triple(app, list.size, list.sumOf { it.byteSize }) }
+    }
+
+    val appFiltered = remember(items, activeApp) {
+        if (activeApp == null) items else items.filter { it.app == activeApp }
+    }
+
+    val availableSubGroups = remember(appFiltered) {
+        appFiltered.groupBy { it.subGroup }
+            .entries
+            .sortedByDescending { it.value.size }
+            .map { (sub, list) -> sub to list.size }
+    }
+
+    val visibleItems = remember(appFiltered, activeSubGroup) {
+        if (activeSubGroup == null) appFiltered else appFiltered.filter { it.subGroup == activeSubGroup }
+    }
+
+    val selectableVisible = remember(visibleItems) {
+        visibleItems.filterNot { it.isProtected }
+    }
+
+    val selectedBytes = remember(items, selectedUris) {
+        items.filter { it.contentUri in selectedUris }.sumOf { it.byteSize }
+    }
+
+    val totalSocialBytes = remember(items) { items.sumOf { it.byteSize } }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Social",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "${selectedUris.size} of ${visibleItems.size} selected · ${
+                            ChaffContract.formatBytes(selectedBytes)
+                        }",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(
+                    enabled = selectableVisible.isNotEmpty(),
+                    onClick = {
+                        val visibleSelectableUris = selectableVisible.map { it.contentUri }.toSet()
+                        val allSelected = visibleSelectableUris.isNotEmpty() &&
+                            visibleSelectableUris.all { it in selectedUris }
+                        onSetSelected(if (allSelected) emptySet() else visibleSelectableUris)
+                    },
+                ) {
+                    val visibleSelectableUris = selectableVisible.map { it.contentUri }.toSet()
+                    val allSelected = visibleSelectableUris.isNotEmpty() &&
+                        visibleSelectableUris.all { it in selectedUris }
+                    Text(if (allSelected) "Clear All" else "Select All")
+                }
+            }
+
+            if (appBuckets.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = activeApp == null,
+                            onClick = {
+                                activeApp = null
+                                activeSubGroup = null
+                            },
+                            label = {
+                                Text(
+                                    "All · ${items.size} · ${ChaffContract.formatBytes(totalSocialBytes)}",
+                                    maxLines = 1,
+                                )
+                            },
+                        )
+                    }
+                    items(appBuckets, key = { it.first.name }) { (app, count, bytes) ->
+                        FilterChip(
+                            selected = activeApp == app,
+                            onClick = {
+                                activeApp = app
+                                activeSubGroup = null
+                            },
+                            label = {
+                                Text(
+                                    "${app.displayName} · $count · ${ChaffContract.formatBytes(bytes)}",
+                                    maxLines = 1,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (availableSubGroups.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = activeSubGroup == null,
+                            onClick = { activeSubGroup = null },
+                            label = { Text("All types") },
+                        )
+                    }
+                    items(availableSubGroups, key = { it.first.name }) { (sub, count) ->
+                        FilterChip(
+                            selected = activeSubGroup == sub,
+                            onClick = { activeSubGroup = sub },
+                            label = { Text("${sub.displayName} · $count") },
+                        )
+                    }
+                }
+            }
+
+            if (visibleItems.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = "No accessible social media items match this filter. Camera originals are never included here.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp),
+                ) {
+                    items(visibleItems, key = { it.contentUri }) { item ->
+                        SocialCandidateTile(
+                            candidate = item,
+                            isSelected = item.contentUri in selectedUris,
+                            repository = repository,
+                            onClick = { onToggleUri(item.contentUri) },
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showInaccessibleCard = !showInaccessibleCard },
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Apps Chaff can't access",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = if (showInaccessibleCard) "Hide" else "Show",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (showInaccessibleCard) {
+                        Text(
+                            text = "Android scoped storage keeps these private: Snapchat private Memories, WhatsApp .Statuses/hidden chats, Telegram internal cache, Instagram in-app saves, and Signal.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !isApplying,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(0.36f),
+                ) {
+                    Text("Cancel")
+                }
+
+                Button(
+                    onClick = {
+                        onConfirmTrash(items.filter { it.contentUri in selectedUris && !it.isProtected })
+                    },
+                    enabled = selectedUris.isNotEmpty() && !isApplying,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(0.64f),
+                ) {
+                    Text(
+                        text = "Move Selected to 30-Day Trash",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SocialCandidateTile(
+    candidate: SocialCandidate,
+    isSelected: Boolean,
+    repository: GalleryRepository,
+    onClick: () -> Unit,
+) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, candidate.contentUri) {
+        value = repository.loadThumbnail(candidate.contentUri)
+    }
+
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !candidate.isProtected, onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(
+                    width = if (isSelected) 2.dp else 1.dp,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.outline
+                    },
+                    shape = shape,
+                ),
+        ) {
+            val loaded = bitmap
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded.asImageBitmap(),
+                    contentDescription = candidate.reason,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = ChaffIcons.SocialApps,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+
+            if (candidate.isProtected) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp),
+                ) {
+                    Icon(
+                        imageVector = ChaffIcons.ShieldLock,
+                        contentDescription = "Protected",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(4.dp).size(14.dp),
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                Color.Black.copy(alpha = 0.45f)
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = ChaffIcons.Check,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = Color.Black.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(topEnd = 8.dp),
+                modifier = Modifier.align(Alignment.BottomStart),
+            ) {
+                Text(
+                    text = ChaffContract.formatBytes(candidate.byteSize),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "${candidate.app.displayName} · ${candidate.subGroup.displayName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            candidate.duplicateBadge?.let { badge ->
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (candidate.isProtected) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Protected",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
             }
         }
     }

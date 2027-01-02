@@ -10,8 +10,8 @@ use chaff_core::{
     DietOutcome, Disposition, FaceDetector, FolderOrigin, HeuristicFaceDetector, IngestedRecord,
     LumaStats, MediaId, MediaItem, MemeAssessment, MemeSignal, NoopFaceDetector, PerceptualHash,
     PlannedAction, ProtectionLock, QualityScore, ScanEntryInput, ScanReport, ScanResult,
-    ScanWarning, discover_media_files, finalize_ingested_records, ingest_entries_chunk,
-    scan_entries_and_plan, shrink_image_atomic,
+    ScanWarning, SocialApp, SocialClassification, SocialSubGroup, discover_media_files,
+    finalize_ingested_records, ingest_entries_chunk, scan_entries_and_plan, shrink_image_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -175,6 +175,30 @@ pub struct ScannedItemSummary {
     /// Plain-language triggered signals (populated for meme transparency, `REQ-MEME-003`).
     #[serde(default)]
     pub signals: Vec<String>,
+    /// Reliable social-app classification (never present for `Camera`/optical-EXIF originals, `REQ-SOC-002`).
+    #[serde(default)]
+    pub social: Option<SocialClassification>,
+}
+
+/// Social media item DTO powering the dedicated **Social** dashboard mode (`REQ-SOC-001..003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialItemDto {
+    #[serde(with = "u64_decimal_str")]
+    pub media_id: u64,
+    pub path: String,
+    pub content_uri: Option<String>,
+    pub byte_size: u64,
+    pub app: SocialApp,
+    pub sub_group: SocialSubGroup,
+    pub is_duplicate_or_forward: bool,
+    pub duplicate_badge: Option<String>,
+    pub clutter_kind: Option<ClutterKind>,
+    pub reason: String,
+    pub reclaimable_bytes: u64,
+    pub is_protected: bool,
+    pub protection_locks: Vec<ProtectionLock>,
+    #[serde(default)]
+    pub signals: Vec<String>,
 }
 
 /// Output payload inside `FfiResponse<ScanGalleryData>` (`REQ-AND-002`, `REQ-AND-004`).
@@ -187,6 +211,8 @@ pub struct ScanGalleryData {
     pub diet_paths: Vec<String>,
     pub actions: Vec<PlannedUriAction>,
     pub items: Vec<ScannedItemSummary>,
+    #[serde(default)]
+    pub social_items: Vec<SocialItemDto>,
     pub report: ScanReport,
     pub warnings: Vec<ScanWarning>,
 }
@@ -677,6 +703,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
     }
 
     let mut items = Vec::with_capacity(scan_res.items.len());
+    let mut social_items = Vec::new();
     for item in &scan_res.items {
         let content_uri = scan_res.content_uris.get(&item.id).cloned();
         let (meme_score, face_confidence, signals) =
@@ -692,6 +719,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
                     (m.meme_score.get(), m.face_confidence.get(), tags)
                 });
         let locks: Vec<ProtectionLock> = item.protection_locks().iter().copied().collect();
+        let social = scan_res.social_classifications.get(&item.id).cloned();
 
         let (planned_action, clutter_kind, reason, reclaimable_bytes) =
             if let Some(act) = actions_by_id.get(&item.id) {
@@ -704,6 +732,35 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
             } else {
                 (None, None, describe_item_retention(item), 0)
             };
+
+        if let Some(ref cls) = social {
+            let duplicate_badge = match clutter_kind {
+                Some(ClutterKind::ExactDuplicate) => Some("Exact duplicate".to_owned()),
+                Some(ClutterKind::NearDuplicate) => Some("Near duplicate".to_owned()),
+                _ if cls.is_duplicate_or_forward => Some("Repeated forward".to_owned()),
+                _ => None,
+            };
+            social_items.push(SocialItemDto {
+                media_id: item.id.get(),
+                path: item.path.to_string_lossy().into_owned(),
+                content_uri: content_uri.clone(),
+                byte_size: item.byte_size,
+                app: cls.app,
+                sub_group: cls.sub_group,
+                is_duplicate_or_forward: cls.is_duplicate_or_forward,
+                duplicate_badge,
+                clutter_kind,
+                reason: reason.clone(),
+                reclaimable_bytes: if reclaimable_bytes > 0 {
+                    reclaimable_bytes
+                } else {
+                    item.byte_size
+                },
+                is_protected: item.is_protected(),
+                protection_locks: locks.clone(),
+                signals: signals.clone(),
+            });
+        }
 
         items.push(ScannedItemSummary {
             media_id: item.id.get(),
@@ -719,6 +776,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
             reason,
             reclaimable_bytes,
             signals,
+            social,
         });
     }
 
@@ -728,6 +786,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
         diet_paths,
         actions,
         items,
+        social_items,
         report: scan_res.report,
         warnings: scan_res.warnings,
     }

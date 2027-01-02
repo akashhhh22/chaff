@@ -164,8 +164,54 @@ object ChaffIcons {
         }
     }
 
+    val SocialApps: ImageVector by lazy {
+        strokeIcon("SocialApps") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 6f)
+                horizontalLineTo(15f)
+                verticalLineTo(13f)
+                horizontalLineTo(8f)
+                lineTo(4f, 16f)
+                close()
+                moveTo(10f, 16f)
+                horizontalLineTo(16f)
+                lineTo(20f, 19f)
+                verticalLineTo(10f)
+                horizontalLineTo(18f)
+            }
+        }
+    }
+
+    val BurstFrames: ImageVector by lazy {
+        strokeIcon("BurstFrames") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(10f, 6f)
+                horizontalLineTo(20f)
+                verticalLineTo(18f)
+                horizontalLineTo(10f)
+                close()
+                moveTo(7f, 8f)
+                verticalLineTo(16f)
+                moveTo(4f, 10f)
+                verticalLineTo(14f)
+            }
+        }
+    }
+
     fun forBucket(bucket: SmartBucket): ImageVector = when (bucket) {
+        SmartBucket.SOCIAL -> SocialApps
         SmartBucket.MEMES -> MemesChat
+        SmartBucket.BURSTS -> BurstFrames
         SmartBucket.DUPLICATES -> DuplicatesStack
         SmartBucket.SCREENSHOTS -> ScreenshotPhone
         SmartBucket.POCKET_BLUR -> PocketBlur

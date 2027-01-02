@@ -12,6 +12,8 @@ import com.chaff.app.model.ScanStage
 import com.chaff.app.model.ScanTimings
 import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.model.SmartBucket
+import com.chaff.app.model.SocialAppFilter
+import com.chaff.app.model.SocialSubGroupFilter
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -207,8 +209,10 @@ class ChaffAppVerificationTest {
         assertEquals(4, summary.faceShieldedCount)
         assertEquals(7, summary.protectedCount)
         assertEquals(6_000_000L, summary.totalReclaimableBytes)
+        assertEquals(0, summary.bucketCount(SmartBucket.SOCIAL))
         assertEquals(1, summary.bucketCount(SmartBucket.MEMES))
-        assertEquals(1, summary.bucketCount(SmartBucket.DUPLICATES))
+        assertEquals(1, summary.bucketCount(SmartBucket.BURSTS))
+        assertEquals(0, summary.bucketCount(SmartBucket.DUPLICATES))
         assertEquals(1, summary.bucketCount(SmartBucket.SCREENSHOTS))
         assertEquals(1, summary.bucketCount(SmartBucket.POCKET_BLUR))
         assertEquals(1, summary.bucketCount(SmartBucket.GHOST_DIET))
@@ -603,6 +607,127 @@ class ChaffAppVerificationTest {
             store.save(parsed)
             val reloaded = store.load()
             assertEquals(expectedTags, reloaded?.byBucket?.getValue(SmartBucket.MEMES)?.single()?.signals)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun step5_social_items_parse_filter_and_persist_roundtrip() {
+        assertEquals(7, SmartBucket.entries.size)
+        val sampleResponse = """
+            {
+              "ok": true,
+              "data": {
+                "run_id": "step5-social",
+                "trash_uris": [],
+                "diet_paths": [],
+                "actions": [
+                  {
+                    "media_id": "10",
+                    "path": "/storage/emulated/0/DCIM/Camera/BURST_2.jpg",
+                    "content_uri": "content://media/external/images/media/10",
+                    "action_kind": "AutoTrash",
+                    "clutter_kind": "BurstInferior",
+                    "reason": "Softer burst frame",
+                    "confidence": 85,
+                    "meme_score": 0,
+                    "protection_locks": [],
+                    "reclaimable_bytes": 1500000
+                  },
+                  {
+                    "media_id": "11",
+                    "path": "/storage/emulated/0/WhatsApp Images/DUP.jpg",
+                    "content_uri": "content://media/external/images/media/11",
+                    "action_kind": "AutoTrash",
+                    "clutter_kind": "ExactDuplicate",
+                    "reason": "Exact duplicate",
+                    "confidence": 100,
+                    "meme_score": 0,
+                    "protection_locks": [],
+                    "reclaimable_bytes": 450000
+                  }
+                ],
+                "items": [],
+                "social_items": [
+                  {
+                    "media_id": "18446744073709551615",
+                    "path": "/storage/emulated/0/WhatsApp Images/IMG-20261231-WA0001.jpg",
+                    "content_uri": "content://media/external/images/media/601",
+                    "byte_size": 450000,
+                    "app": "WhatsApp",
+                    "sub_group": "RepeatedForward",
+                    "is_duplicate_or_forward": true,
+                    "duplicate_badge": "Repeated forward",
+                    "clutter_kind": "ExactDuplicate",
+                    "reason": "Exact duplicate",
+                    "reclaimable_bytes": 450000,
+                    "is_protected": false,
+                    "protection_locks": [],
+                    "signals": ["WhatsApp / Downloads"]
+                  },
+                  {
+                    "media_id": "602",
+                    "path": "/storage/emulated/0/Pictures/Instagram/family.jpg",
+                    "content_uri": "content://media/external/images/media/602",
+                    "byte_size": 800000,
+                    "app": "Instagram",
+                    "sub_group": "Other",
+                    "is_duplicate_or_forward": false,
+                    "duplicate_badge": null,
+                    "clutter_kind": null,
+                    "reason": "Protected by Face Shield",
+                    "reclaimable_bytes": 800000,
+                    "is_protected": true,
+                    "protection_locks": ["FaceShieldProtected"],
+                    "signals": []
+                  }
+                ],
+                "report": {
+                  "scanned_files": 4,
+                  "protected_items": 1,
+                  "face_shielded_items": 1,
+                  "exact_duplicates": 1,
+                  "near_duplicates": 0,
+                  "burst_rejects": 1,
+                  "memes": 0,
+                  "pocket_dark": 0,
+                  "overexposed": 0,
+                  "blurry": 0,
+                  "expired_screenshots": 0,
+                  "ghost_diet_candidates": 0,
+                  "social_items": 2,
+                  "total_planned_actions": 2,
+                  "total_reclaimable_bytes": 1950000,
+                  "warnings_count": 0
+                },
+                "warnings": []
+              }
+            }
+        """.trimIndent()
+
+        val parsed = ChaffContract.parseScanResponseJson(sampleResponse).getOrThrow()
+        assertEquals(1, parsed.bucketCount(SmartBucket.BURSTS))
+        assertEquals(1, parsed.bucketCount(SmartBucket.DUPLICATES))
+        assertEquals(2, parsed.bucketCount(SmartBucket.SOCIAL))
+        assertEquals(1_250_000L, parsed.bucketBytes(SmartBucket.SOCIAL))
+
+        val wa = parsed.socialItems.first { it.app == SocialAppFilter.WHATSAPP }
+        assertEquals("18446744073709551615", wa.mediaId)
+        assertEquals(SocialSubGroupFilter.REPEATED_FORWARD, wa.subGroup)
+        assertEquals("Repeated forward", wa.duplicateBadge)
+        assertFalse(wa.isProtected)
+
+        val ig = parsed.socialItems.first { it.app == SocialAppFilter.INSTAGRAM }
+        assertTrue(ig.isProtected)
+        assertEquals(null, ig.duplicateBadge)
+
+        val tempDir = Files.createTempDirectory("chaff_step5_social").toFile()
+        try {
+            val store = LastScanStore(File(tempDir, "chaff_last_scan.json"))
+            store.save(parsed)
+            val reloaded = store.load()
+            assertEquals(parsed.socialItems, reloaded?.socialItems)
         } finally {
             tempDir.deleteRecursively()
         }

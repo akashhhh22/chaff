@@ -10,14 +10,24 @@ enum class SmartBucket(
     val subtitle: String,
     val isGhostDiet: Boolean,
 ) {
+    SOCIAL(
+        title = "Social",
+        subtitle = "WhatsApp, Instagram, Telegram, Snapchat, Reddit, and more",
+        isGhostDiet = false,
+    ),
     MEMES(
-        title = "Memes & WhatsApp",
-        subtitle = "Forwarded captions, greeting graphics, and chat clutter",
+        title = "Memes",
+        subtitle = "Multi-gate captioned graphics and forwarded visual memes",
+        isGhostDiet = false,
+    ),
+    BURSTS(
+        title = "Bursts",
+        subtitle = "Softer or inferior frames from rapid camera bursts",
         isGhostDiet = false,
     ),
     DUPLICATES(
-        title = "Duplicates & Bursts",
-        subtitle = "Exact copies, recompressed forwards, and softer burst frames",
+        title = "Duplicates",
+        subtitle = "Exact copies and recompressed near-duplicates",
         isGhostDiet = false,
     ),
     SCREENSHOTS(
@@ -26,7 +36,7 @@ enum class SmartBucket(
         isGhostDiet = false,
     ),
     POCKET_BLUR(
-        title = "Pocket & Blurry",
+        title = "Blurry & Pocket",
         subtitle = "Pitch-dark pocket shots, blown flash frames, and motion blur",
         isGhostDiet = false,
     ),
@@ -36,6 +46,55 @@ enum class SmartBucket(
         isGhostDiet = true,
     ),
 }
+
+enum class SocialAppFilter(val wireName: String, val displayName: String) {
+    WHATSAPP("WhatsApp", "WhatsApp"),
+    INSTAGRAM("Instagram", "Instagram"),
+    TELEGRAM("Telegram", "Telegram"),
+    SNAPCHAT("Snapchat", "Snapchat"),
+    REDDIT("Reddit", "Reddit"),
+    TWITTER_X("TwitterX", "Twitter / X"),
+    FACEBOOK("Facebook", "Facebook"),
+    MESSENGER("Messenger", "Messenger"),
+    DISCORD("Discord", "Discord"),
+    OTHER_SOCIAL("OtherSocial", "Other Social");
+
+    companion object {
+        fun fromWire(raw: String): SocialAppFilter =
+            entries.firstOrNull { it.wireName.equals(raw, ignoreCase = true) } ?: OTHER_SOCIAL
+    }
+}
+
+enum class SocialSubGroupFilter(val wireName: String, val displayName: String) {
+    RECEIVED("Received", "Received"),
+    SENT("Sent", "Sent"),
+    REPEATED_FORWARD("RepeatedForward", "Repeated Forward"),
+    STATUS_OR_STORY_SAVE("StatusOrStorySave", "Status / Story"),
+    CHAT_SCREENSHOT("ChatScreenshot", "Chat Screenshot"),
+    OTHER("Other", "Other");
+
+    companion object {
+        fun fromWire(raw: String): SocialSubGroupFilter =
+            entries.firstOrNull { it.wireName.equals(raw, ignoreCase = true) } ?: OTHER
+    }
+}
+
+data class SocialCandidate(
+    val mediaId: String,
+    val path: String,
+    val contentUri: String,
+    val byteSize: Long,
+    val app: SocialAppFilter,
+    val subGroup: SocialSubGroupFilter,
+    val isDuplicateOrForward: Boolean,
+    val duplicateBadge: String?,
+    val clutterKind: String?,
+    val reason: String,
+    val reclaimableBytes: Long,
+    val isProtected: Boolean,
+    val protectionLocks: List<String> = emptyList(),
+    val signals: List<String> = emptyList(),
+)
 
 enum class ScreenshotTtlOption(val label: String, val hours: Long) {
     HOURS_24("24h", 24L),
@@ -101,13 +160,22 @@ data class DashboardSummary(
     val totalReclaimableBytes: Long,
     val warningsCount: Int,
     val byBucket: Map<SmartBucket, List<ActionCandidate>>,
+    val socialItems: List<SocialCandidate> = emptyList(),
     val timings: ScanTimings? = null,
 ) {
     fun bucketBytes(bucket: SmartBucket): Long =
-        byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
+        if (bucket == SmartBucket.SOCIAL) {
+            socialItems.sumOf { it.byteSize }
+        } else {
+            byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
+        }
 
     fun bucketCount(bucket: SmartBucket): Int =
-        byBucket[bucket].orEmpty().size
+        if (bucket == SmartBucket.SOCIAL) {
+            socialItems.size
+        } else {
+            byBucket[bucket].orEmpty().size
+        }
 }
 
 data class ShrinkSummary(
@@ -193,7 +261,8 @@ object ChaffContract {
         }
         return when (clutterKind) {
             "Meme" -> SmartBucket.MEMES
-            "ExactDuplicate", "NearDuplicate", "BurstInferior" -> SmartBucket.DUPLICATES
+            "BurstInferior" -> SmartBucket.BURSTS
+            "ExactDuplicate", "NearDuplicate" -> SmartBucket.DUPLICATES
             "ExpiredScreenshot" -> SmartBucket.SCREENSHOTS
             "PocketDark", "Overexposed", "Blurry" -> SmartBucket.POCKET_BLUR
             else -> SmartBucket.MEMES
@@ -389,6 +458,9 @@ object ChaffContract {
             )
         }
 
+        val socialJson = data.optJSONArray("social_items") ?: JSONArray()
+        val socialItems = parseSocialItemsArray(socialJson)
+
         DashboardSummary(
             runId = data.optString("run_id", ""),
             scannedFiles = report.optInt("scanned_files", 0),
@@ -397,7 +469,49 @@ object ChaffContract {
             totalReclaimableBytes = report.optLong("total_reclaimable_bytes", 0L),
             warningsCount = report.optInt("warnings_count", 0),
             byBucket = grouped,
+            socialItems = socialItems,
         )
+    }
+
+    private fun parseStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val value = arr.optString(i, "")
+                if (value.isNotBlank()) add(value)
+            }
+        }
+    }
+
+    private fun parseSocialItemsArray(arr: JSONArray): List<SocialCandidate> {
+        val out = ArrayList<SocialCandidate>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val uri = obj.optString("content_uri", "")
+            if (uri.isBlank()) continue
+            val dupBadgeRaw = if (obj.isNull("duplicate_badge")) "" else obj.optString("duplicate_badge", "")
+            val clutterRaw = if (obj.isNull("clutter_kind")) "" else obj.optString("clutter_kind", "")
+            val byteSize = obj.optLong("byte_size", 0L).coerceAtLeast(0L)
+            out.add(
+                SocialCandidate(
+                    mediaId = obj.optString("media_id", i.toString()),
+                    path = obj.optString("path", ""),
+                    contentUri = uri,
+                    byteSize = byteSize,
+                    app = SocialAppFilter.fromWire(obj.optString("app", "OtherSocial")),
+                    subGroup = SocialSubGroupFilter.fromWire(obj.optString("sub_group", "Other")),
+                    isDuplicateOrForward = obj.optBoolean("is_duplicate_or_forward", false),
+                    duplicateBadge = dupBadgeRaw.ifBlank { null },
+                    clutterKind = clutterRaw.ifBlank { null },
+                    reason = obj.optString("reason", ""),
+                    reclaimableBytes = obj.optLong("reclaimable_bytes", byteSize).coerceAtLeast(0L),
+                    isProtected = obj.optBoolean("is_protected", false),
+                    protectionLocks = parseStringList(obj.optJSONArray("protection_locks")),
+                    signals = parseStringList(obj.optJSONArray("signals")),
+                ),
+            )
+        }
+        return out
     }
 
     fun buildShrinkRequestJson(candidates: List<ActionCandidate>): String {
@@ -476,6 +590,28 @@ object ChaffContract {
             bucketsObj.put(bucket.name, arr)
         }
 
+        val socialArr = JSONArray()
+        for (item in summary.socialItems) {
+            val locksArr = JSONArray().apply { item.protectionLocks.forEach { put(it) } }
+            val sigArr = JSONArray().apply { item.signals.forEach { put(it) } }
+            val obj = JSONObject()
+                .put("media_id", item.mediaId)
+                .put("path", item.path)
+                .put("content_uri", item.contentUri)
+                .put("byte_size", item.byteSize)
+                .put("app", item.app.wireName)
+                .put("sub_group", item.subGroup.wireName)
+                .put("is_duplicate_or_forward", item.isDuplicateOrForward)
+                .put("duplicate_badge", item.duplicateBadge ?: JSONObject.NULL)
+                .put("clutter_kind", item.clutterKind ?: JSONObject.NULL)
+                .put("reason", item.reason)
+                .put("reclaimable_bytes", item.reclaimableBytes)
+                .put("is_protected", item.isProtected)
+                .put("protection_locks", locksArr)
+                .put("signals", sigArr)
+            socialArr.put(obj)
+        }
+
         val out = JSONObject()
             .put("run_id", summary.runId)
             .put("scanned_files", summary.scannedFiles)
@@ -484,6 +620,7 @@ object ChaffContract {
             .put("total_reclaimable_bytes", summary.totalReclaimableBytes)
             .put("warnings_count", summary.warningsCount)
             .put("by_bucket", bucketsObj)
+            .put("social_items", socialArr)
 
         summary.timings?.let { t ->
             out.put(
@@ -556,6 +693,8 @@ object ChaffContract {
             )
         }
 
+        val socialItems = parseSocialItemsArray(root.optJSONArray("social_items") ?: JSONArray())
+
         return DashboardSummary(
             runId = root.optString("run_id", ""),
             scannedFiles = root.optInt("scanned_files", 0),
@@ -564,6 +703,7 @@ object ChaffContract {
             totalReclaimableBytes = root.optLong("total_reclaimable_bytes", 0L),
             warningsCount = root.optInt("warnings_count", 0),
             byBucket = grouped,
+            socialItems = socialItems,
             timings = timings,
         )
     }

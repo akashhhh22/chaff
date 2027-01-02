@@ -208,6 +208,26 @@ Unlocked items (`protection_locks.is_empty()`) that pass all multi-gate rules in
 
 ---
 
+## 6b. Social Media Mode Requirements (`REQ-SOC-*`)
+
+### `REQ-SOC-001` — Reliable `SocialApp` & `SocialSubGroup` Classification
+Social mode groups non-camera media strictly from reliable folder segments, OEM Android `MediaStore` `relative_path` conventions, explicit filename prefixes, and duplicate/near-duplicate cluster membership (never guessing from visual style alone):
+- **`SocialApp`**: `WhatsApp`, `Instagram`, `Telegram`, `Snapchat`, `Reddit`, `TwitterX`, `Facebook`, `Messenger`, `Discord`, `OtherSocial`.
+- **`SocialSubGroup`**: `Received`, `Sent`, `RepeatedForward`, `StatusOrStorySave`, `ChatScreenshot`, `Other`.
+  - Reliable folder cues: e.g., `WhatsApp Images/Sent/` → `WhatsApp` + `Sent`; `WhatsApp Images/.Statuses/` or `Status`/`Story` folder → `StatusOrStorySave`; `Android/media/com.whatsapp/...`, `Pictures/Instagram/`, `DCIM/Snapchat/`, `Pictures/Telegram/`, `Pictures/Reddit/`, `Pictures/Twitter/`, `Pictures/Facebook/`, `Pictures/Messenger/`, `Pictures/Discord/`.
+  - Reliable filename cues: `IMG-YYYYMMDD-WA*`/`STK-*-WA*` → `WhatsApp`, `FB_IMG_*` → `Facebook`, `Snapchat-*` → `Snapchat`, `RDT_*` → `Reddit`, and OEM Samsung/Pixel app-tagged screenshots (`Screenshot_*_<AppName>`) → `<App>` + `ChatScreenshot`.
+  - Cluster cue: items belonging to an exact-duplicate or near-duplicate cluster (`cluster_size >= 2`) inside a social app classify as `RepeatedForward` (unless more specific `ChatScreenshot`, `Sent`, or `StatusOrStorySave` applies) and carry an explicit duplicate/repeated-forward badge.
+
+### `REQ-SOC-002` — Camera & Optical-EXIF Hard Exclusion Invariant
+Items with `FolderOrigin::Camera` OR authentic optical `CameraExif::has_optical_signature()` MUST NEVER appear in Social mode, regardless of filename, subfolder hints, or duplicate cluster membership.
+
+### `REQ-SOC-003` — Distinct Social vs. Memes Modes & Platform Transparency
+1. Dashboard exposes 7 distinct modes: **Social**, **Memes**, **Bursts**, **Duplicates**, **Expired Screenshots**, **Blurry & Pocket**, and **Ghost Diet**.
+2. **Social** mode is separate from **Memes** mode (which strictly lists multi-gate visual meme candidates).
+3. Inside **Social**, the review UI provides per-app filter chips (count + total size), sub-group filters, duplicate/repeated-forward badges, empty default selection (`0` selected), and an **"Apps Chaff can't access"** info card explaining scoped-storage limits (Snapchat private Memories, WhatsApp `.Statuses`/hidden chats, Telegram internal cache, Instagram in-app saves, Signal).
+
+---
+
 ## 7. "Ghost Diet" Compaction Requirements (`REQ-DIET-*`)
 
 ### `REQ-DIET-001` — Ghost Diet Eligibility & Pure-Rust Re-Encoding
