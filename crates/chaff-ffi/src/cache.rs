@@ -1,4 +1,5 @@
-//! Rust-owned incremental ingestion cache (`schema_version = 3`) for `chaff-ffi` (`REQ-AND-006`).
+//! Rust-owned incremental ingestion cache (`schema_version = 4`, with clean `v3` fallback)
+//! for `chaff-ffi` (`REQ-AND-006`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract::{AndroidMediaEntry, IngestedRecordDto};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -27,6 +28,25 @@ impl CacheKey {
             path: entry.path.clone(),
             size_bytes: entry.size_bytes.unwrap_or(0),
             modified_epoch_secs: entry.modified_epoch_secs.unwrap_or(0),
+        }
+    }
+}
+
+/// Cached unreadable/unsupported file metadata so unchanged files are not re-decoded every scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedCacheEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+    pub reason: String,
+}
+
+impl SkippedCacheEntry {
+    pub fn key(&self) -> CacheKey {
+        CacheKey {
+            path: self.path.clone(),
+            size_bytes: self.size_bytes,
+            modified_epoch_secs: self.modified_epoch_secs,
         }
     }
 }
@@ -64,12 +84,16 @@ impl CacheEntryV3 {
 pub struct CacheFileV3 {
     pub schema_version: u32,
     pub entries: Vec<CacheEntryV3>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedCacheEntry>,
 }
 
 type CacheMap = HashMap<CacheKey, CacheEntryV3>;
+type SkippedMap = HashMap<CacheKey, SkippedCacheEntry>;
 
 struct CacheSlot {
     map: CacheMap,
+    skipped: SkippedMap,
     dirty: bool,
 }
 
@@ -86,26 +110,31 @@ pub fn validate_cache_path(raw: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(trimmed))
 }
 
-fn load_map_from_disk(path: &Path) -> CacheMap {
+fn load_state_from_disk(path: &Path) -> (CacheMap, SkippedMap) {
     let Ok(file) = File::open(path) else {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     };
     let reader = BufReader::new(file);
     let Ok(parsed): Result<CacheFileV3, _> = serde_json::from_reader(reader) else {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     };
-    if parsed.schema_version != CACHE_SCHEMA_VERSION {
-        return HashMap::new();
+    // Accept v4 (native) and v3 (migrate valid records cleanly without forcing a cold rescan).
+    if parsed.schema_version != CACHE_SCHEMA_VERSION && parsed.schema_version != 3 {
+        return (HashMap::new(), HashMap::new());
     }
 
     let mut map = HashMap::with_capacity(parsed.entries.len());
     for entry in parsed.entries {
         map.insert(entry.key(), entry);
     }
-    map
+    let mut skipped = HashMap::with_capacity(parsed.skipped.len());
+    for entry in parsed.skipped {
+        skipped.insert(entry.key(), entry);
+    }
+    (map, skipped)
 }
 
-fn save_map_atomic(path: &Path, map: &CacheMap) -> Result<u64, String> {
+fn save_map_atomic(path: &Path, map: &CacheMap, skipped: &SkippedMap) -> Result<u64, String> {
     let started = Instant::now();
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -118,6 +147,7 @@ fn save_map_atomic(path: &Path, map: &CacheMap) -> Result<u64, String> {
     let payload = CacheFileV3 {
         schema_version: CACHE_SCHEMA_VERSION,
         entries: map.values().cloned().collect(),
+        skipped: skipped.values().cloned().collect(),
     };
 
     let write_res = (|| -> Result<(), String> {
@@ -144,12 +174,13 @@ fn save_map_atomic(path: &Path, map: &CacheMap) -> Result<u64, String> {
 }
 
 /// Reloads `path` from disk into the in-memory registry and returns `(cache_load_ms, diff_hits, missing)`.
+/// Both valid cached records and unchanged unreadable/unsupported `skipped` entries count as hits.
 pub fn load_and_diff(
     path: &Path,
     entries: &[AndroidMediaEntry],
 ) -> (u64, usize, Vec<(usize, bool)>) {
     let started = Instant::now();
-    let map = load_map_from_disk(path);
+    let (map, skipped) = load_state_from_disk(path);
     let load_ms = started.elapsed().as_millis() as u64;
 
     let mut size_counts: HashMap<u64, usize> = HashMap::with_capacity(entries.len());
@@ -166,6 +197,10 @@ pub fn load_and_diff(
             .size_bytes
             .is_some_and(|sz| size_counts.get(&sz).copied().unwrap_or(0) > 1);
         let key = CacheKey::from_entry(entry);
+        if skipped.contains_key(&key) {
+            hits += 1;
+            continue;
+        }
         match map.get(&key) {
             Some(cached) if !needs_exact_hash || cached.exact_hash_computed => {
                 hits += 1;
@@ -179,38 +214,60 @@ pub fn load_and_diff(
     let mut guard = global_cache_registry()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    guard.insert(path.to_path_buf(), CacheSlot { map, dirty: false });
+    guard.insert(
+        path.to_path_buf(),
+        CacheSlot {
+            map,
+            skipped,
+            dirty: false,
+        },
+    );
 
     (load_ms, hits, missing)
 }
 
-/// Merges newly ingested records into the cached map for `path`, and checkpoints atomically to
-/// disk when `flush_to_disk` is `true` (eliminating O(N^2) rewrites across chunks).
+/// Merges newly ingested records and unreadable/unsupported skipped entries into the cached state
+/// for `path`, checkpointing atomically to disk when `flush_to_disk` is `true`.
 pub fn merge_and_checkpoint(
     path: &Path,
     new_records: Vec<IngestedRecord>,
+    new_skipped: Vec<SkippedCacheEntry>,
     flush_to_disk: bool,
 ) -> Result<u64, String> {
     let mut guard = global_cache_registry()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let slot = guard
-        .entry(path.to_path_buf())
-        .or_insert_with(|| CacheSlot {
-            map: load_map_from_disk(path),
+    let slot = guard.entry(path.to_path_buf()).or_insert_with(|| {
+        let (map, skipped) = load_state_from_disk(path);
+        CacheSlot {
+            map,
+            skipped,
             dirty: false,
-        });
+        }
+    });
 
     if !new_records.is_empty() {
         for rec in new_records {
             let cached = CacheEntryV3::from_record(rec);
-            slot.map.insert(cached.key(), cached);
+            let key = cached.key();
+            slot.skipped.remove(&key);
+            slot.map.insert(key, cached);
+        }
+        slot.dirty = true;
+    }
+
+    if !new_skipped.is_empty() {
+        for skip in new_skipped {
+            let key = skip.key();
+            if !slot.map.contains_key(&key) {
+                slot.skipped.insert(key, skip);
+            }
         }
         slot.dirty = true;
     }
 
     if flush_to_disk && (slot.dirty || !path.exists()) {
-        let save_ms = save_map_atomic(path, &slot.map)?;
+        let save_ms = save_map_atomic(path, &slot.map, &slot.skipped)?;
         slot.dirty = false;
         Ok(save_ms)
     } else {
@@ -219,8 +276,8 @@ pub fn merge_and_checkpoint(
 }
 
 /// Reads active records directly from the Rust-owned cache for `path` (reloading from disk if cold),
-/// refreshes `content_uri` bindings, prunes deleted keys if any were removed, and persists if dirty
-/// or pruned.
+/// refreshes `content_uri` bindings, prunes deleted keys from both `entries` and `skipped`, and
+/// persists if dirty or pruned.
 pub fn resolve_active_records(
     path: &Path,
     active_entries: &[AndroidMediaEntry],
@@ -228,12 +285,14 @@ pub fn resolve_active_records(
     let mut guard = global_cache_registry()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let slot = guard
-        .entry(path.to_path_buf())
-        .or_insert_with(|| CacheSlot {
-            map: load_map_from_disk(path),
+    let slot = guard.entry(path.to_path_buf()).or_insert_with(|| {
+        let (map, skipped) = load_state_from_disk(path);
+        CacheSlot {
+            map,
+            skipped,
             dirty: false,
-        });
+        }
+    });
 
     let mut active_keys = HashSet::with_capacity(active_entries.len());
     let mut ordered = Vec::with_capacity(active_entries.len());
@@ -248,9 +307,12 @@ pub fn resolve_active_records(
         }
     }
 
-    let before_len = slot.map.len();
+    let before_entries_len = slot.map.len();
+    let before_skipped_len = slot.skipped.len();
     slot.map.retain(|k, _| active_keys.contains(k));
-    if (slot.dirty || slot.map.len() != before_len) && save_map_atomic(path, &slot.map).is_ok() {
+    slot.skipped.retain(|k, _| active_keys.contains(k));
+    let pruned = slot.map.len() != before_entries_len || slot.skipped.len() != before_skipped_len;
+    if (slot.dirty || pruned) && save_map_atomic(path, &slot.map, &slot.skipped).is_ok() {
         slot.dirty = false;
     }
 

@@ -1123,7 +1123,7 @@ fn req_and_006_step2_rust_owned_cache_diff_ingest_finalize_equivalence() {
     assert!(cache_path.exists());
     let cache_disk_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
-    assert_eq!(cache_disk_val["schema_version"], 3);
+    assert_eq!(cache_disk_val["schema_version"], 4);
     assert!(!cache_path.with_extension("v3.json.tmp").exists());
 
     // 3. Finalize directly from Rust cache and verify 1-to-1 equivalence with single-shot scan
@@ -1294,7 +1294,7 @@ fn step3_ingest_chunk_to_cache_batches_disk_flushes_until_flush_true() {
     assert!(cache_path.exists());
     let disk_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
-    assert_eq!(disk_json["schema_version"], 3);
+    assert_eq!(disk_json["schema_version"], 4);
     assert_eq!(disk_json["entries"].as_array().unwrap().len(), 2);
 
     // 3. Finalize sees both cached entries and surfaces plain-language meme signal tags
@@ -1511,4 +1511,117 @@ fn step6_ffi_emits_burst_groups_with_scores_and_reasons() {
         burst.reason
     );
     assert_eq!(burst.frames.iter().filter(|f| f.is_suggested_winner).count(), 1);
+}
+
+/// Regression: Unchanged corrupt/unsupported files emitting `ScanWarning` MUST be recorded in
+/// cache `schema_version = 4` `skipped` list so repeat `diff_cache_json` treats them as cache hits
+/// instead of re-ingesting them on every scan, while changed mtimes/sizes retry cleanly.
+#[test]
+fn fix_skipped_cache_v4_prevents_rescanning_unchanged_corrupt_files() {
+    let sandbox = FfiSandbox::new("fix_skipped_v4");
+    let cache_path = sandbox.path().join("chaff_ingest_cache.v3.json");
+    let cache_path_str = cache_path.to_string_lossy().into_owned();
+    let now_secs = 1_800_900_000u64;
+
+    let valid_bytes = synth_meme_png(480, 480);
+    let corrupt_bytes = b"not-a-valid-image-payload-at-all".to_vec();
+    let p_valid = sandbox.write_with_mtime("WhatsApp Images/ok.png", &valid_bytes, now_secs - 200);
+    let p_corrupt =
+        sandbox.write_with_mtime("DCIM/Camera/bad_heic_stub.jpg", &corrupt_bytes, now_secs - 100);
+
+    let e_valid = AndroidMediaEntry {
+        path: p_valid.to_string_lossy().into_owned(),
+        content_uri: "content://media/external/images/media/8001".to_owned(),
+        size_bytes: Some(valid_bytes.len() as u64),
+        modified_epoch_secs: Some(now_secs - 200),
+        date_taken_epoch_secs: None,
+        needs_exact_hash: Some(false),
+    };
+    let e_corrupt = AndroidMediaEntry {
+        path: p_corrupt.to_string_lossy().into_owned(),
+        content_uri: "content://media/external/images/media/8002".to_owned(),
+        size_bytes: Some(corrupt_bytes.len() as u64),
+        modified_epoch_secs: Some(now_secs - 100),
+        date_taken_epoch_secs: None,
+        needs_exact_hash: Some(false),
+    };
+
+    let entries = vec![e_valid.clone(), e_corrupt.clone()];
+    let entries_json = serde_json::to_string(&entries).unwrap();
+
+    // 1. Cold scan: both missing
+    let diff1: FfiResponse<DiffCacheData> =
+        serde_json::from_str(&diff_cache_json(&cache_path_str, &entries_json)).unwrap();
+    assert!(diff1.ok);
+    assert_eq!(diff1.data.unwrap().missing.len(), 2);
+
+    // 2. Ingest chunk: 1 valid record + 1 warning -> cache v4 records skipped entry on disk
+    let chunk_req = IngestChunkRequest {
+        entries: entries.clone(),
+        flush_to_disk: Some(true),
+        ..IngestChunkRequest::default()
+    };
+    let ing: FfiResponse<IngestChunkToCacheData> = serde_json::from_str(
+        &ingest_chunk_to_cache_json(&cache_path_str, &serde_json::to_string(&chunk_req).unwrap()),
+    )
+    .unwrap();
+    assert!(ing.ok);
+    let ing_data = ing.data.unwrap();
+    assert_eq!(ing_data.ingested_count, 1);
+    assert_eq!(ing_data.warnings.len(), 1);
+
+    let disk_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(disk_json["schema_version"], 4);
+    assert_eq!(disk_json["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(disk_json["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        disk_json["skipped"][0]["path"].as_str(),
+        Some(e_corrupt.path.as_str())
+    );
+    assert_eq!(
+        disk_json["skipped"][0]["size_bytes"].as_u64(),
+        Some(corrupt_bytes.len() as u64)
+    );
+    assert_eq!(
+        disk_json["skipped"][0]["modified_epoch_secs"].as_u64(),
+        Some(now_secs - 100)
+    );
+
+    // 3. Repeat diff with unchanged files: BOTH are cache hits, missing is EMPTY!
+    let diff2: FfiResponse<DiffCacheData> =
+        serde_json::from_str(&diff_cache_json(&cache_path_str, &entries_json)).unwrap();
+    assert!(diff2.ok);
+    let d2 = diff2.data.unwrap();
+    assert_eq!(d2.cache_hits, 2);
+    assert!(
+        d2.missing.is_empty(),
+        "unchanged unreadable file must not be re-ingested: {:?}",
+        d2.missing
+    );
+
+    // 4. Changing mtime of previously skipped file puts ONLY that file back in missing
+    let mut e_corrupt_updated = e_corrupt.clone();
+    e_corrupt_updated.modified_epoch_secs = Some(now_secs - 50);
+    let updated_entries_json =
+        serde_json::to_string(&vec![e_valid.clone(), e_corrupt_updated]).unwrap();
+    let diff3: FfiResponse<DiffCacheData> =
+        serde_json::from_str(&diff_cache_json(&cache_path_str, &updated_entries_json)).unwrap();
+    assert!(diff3.ok);
+    let d3 = diff3.data.unwrap();
+    assert_eq!(d3.cache_hits, 1);
+    assert_eq!(d3.missing.len(), 1);
+    assert_eq!(d3.missing[0].index, 1);
+
+    // 5. Fallback compatibility: schema_version = 3 cache file still migrates valid entries
+    let mut v3_json = disk_json.clone();
+    v3_json["schema_version"] = serde_json::json!(3);
+    v3_json.as_object_mut().unwrap().remove("skipped");
+    fs::write(&cache_path, serde_json::to_string(&v3_json).unwrap()).unwrap();
+    let diff_v3: FfiResponse<DiffCacheData> =
+        serde_json::from_str(&diff_cache_json(&cache_path_str, &entries_json)).unwrap();
+    assert!(diff_v3.ok);
+    let dv3 = diff_v3.data.unwrap();
+    assert_eq!(dv3.cache_hits, 1, "valid v3 entry must migrate without re-decode");
+    assert_eq!(dv3.missing.len(), 1, "corrupt entry retries once to enter v4 skipped list");
 }

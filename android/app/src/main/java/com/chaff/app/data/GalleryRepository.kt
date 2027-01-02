@@ -77,13 +77,16 @@ class GalleryRepository(
         options: ScanOptions,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
         onProgress: (ScanProgressState) -> Unit,
+        onIngestedCount: ((Int) -> Unit)? = null,
     ): DashboardSummary = withContext(Dispatchers.IO) {
         val startedElapsedMs = SystemClock.elapsedRealtime()
         onProgress(ScanProgressState(stage = ScanStage.QUERYING))
 
         currentCoroutineContext().ensureActive()
         val tQueryStart = SystemClock.elapsedRealtime()
-        val entries = queryMediaStoreEntries()
+        val queryResult = queryMediaStoreEntries()
+        val entries = queryResult.entries
+        val skippedUnsupportedCount = queryResult.skippedUnsupportedCount
         val mediaStoreQueryMs = (SystemClock.elapsedRealtime() - tQueryStart).coerceAtLeast(0L)
         currentCoroutineContext().ensureActive()
 
@@ -248,9 +251,16 @@ class GalleryRepository(
         val summary = ChaffContract
             .parseScanResponseJson(finalizeRespJson)
             .getOrThrow()
-            .copy(timings = timings)
+            .copy(
+                skippedUnsupportedCount = skippedUnsupportedCount,
+                timings = timings,
+            )
 
-        Log.i("ChaffPerf", timings.formatLogLine(totalPhotos, cachedPhotos, newTotal))
+        onIngestedCount?.invoke(newProcessedCount)
+        Log.i(
+            "ChaffPerf",
+            "${timings.formatLogLine(totalPhotos, cachedPhotos, newTotal)} skippedUnsupported=$skippedUnsupportedCount",
+        )
         runCatching {
             synchronized(lastScanLock) {
                 lastScanStore.save(summary)
@@ -296,8 +306,13 @@ class GalleryRepository(
             bmp
         }
 
+    private data class MediaStoreQueryResult(
+        val entries: List<GalleryInputEntry>,
+        val skippedUnsupportedCount: Int,
+    )
+
     @Suppress("DEPRECATION")
-    private fun queryMediaStoreEntries(): List<GalleryInputEntry> {
+    private fun queryMediaStoreEntries(): MediaStoreQueryResult {
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
@@ -316,11 +331,26 @@ class GalleryRepository(
             projection.add(MediaStore.Images.Media.IS_PENDING)
         }
 
-        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val baseSelection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             "${MediaStore.Images.Media.IS_TRASHED} = 0 AND ${MediaStore.Images.Media.IS_PENDING} = 0"
         } else {
             null
         }
+        val supportedFilter =
+            "${MediaStore.Images.Media.MIME_TYPE} IN ('image/jpeg', 'image/png', 'image/webp') AND ${MediaStore.Images.Media.SIZE} > 0"
+        val selection = if (baseSelection != null) {
+            "$baseSelection AND $supportedFilter"
+        } else {
+            supportedFilter
+        }
+
+        val totalImages = contentResolver.query(
+            collection,
+            arrayOf(MediaStore.Images.Media._ID),
+            baseSelection,
+            null,
+            null,
+        )?.use { it.count } ?: 0
 
         val entries = ArrayList<GalleryInputEntry>(512)
         contentResolver.query(
@@ -365,7 +395,11 @@ class GalleryRepository(
                 )
             }
         }
-        return entries
+        val skippedUnsupportedCount = (totalImages - entries.size).coerceAtLeast(0)
+        return MediaStoreQueryResult(
+            entries = entries,
+            skippedUnsupportedCount = skippedUnsupportedCount,
+        )
     }
 
     companion object {

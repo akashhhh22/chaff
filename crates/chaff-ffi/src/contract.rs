@@ -1188,8 +1188,12 @@ pub fn ingest_chunk_to_cache_json(cache_path: &str, chunk_json: &str) -> String 
 
         let flush_to_disk = req.flush_to_disk.unwrap_or(true);
         if req.entries.is_empty() {
-            let cache_save_ms =
-                crate::cache::merge_and_checkpoint(&path, Vec::new(), flush_to_disk)?;
+            let cache_save_ms = crate::cache::merge_and_checkpoint(
+                &path,
+                Vec::new(),
+                Vec::new(),
+                flush_to_disk,
+            )?;
             return Ok(IngestChunkToCacheData {
                 ingested_count: 0,
                 warnings: Vec::new(),
@@ -1198,8 +1202,17 @@ pub fn ingest_chunk_to_cache_json(cache_path: &str, chunk_json: &str) -> String 
             });
         }
 
+        let mut entry_meta_by_path: HashMap<String, (u64, u64)> =
+            HashMap::with_capacity(req.entries.len());
         let mut scan_inputs = Vec::with_capacity(req.entries.len());
         for entry in &req.entries {
+            entry_meta_by_path.insert(
+                entry.path.clone(),
+                (
+                    entry.size_bytes.unwrap_or(0),
+                    entry.modified_epoch_secs.unwrap_or(0),
+                ),
+            );
             let entry_path = PathBuf::from(&entry.path);
             let precomputed_face_score = resolve_precomputed_face_score(
                 req.face_scores.as_ref(),
@@ -1227,8 +1240,22 @@ pub fn ingest_chunk_to_cache_json(cache_path: &str, chunk_json: &str) -> String 
 
         let out = ingest_entries_chunk(&scan_inputs, &config, fallback_detector);
         let ingested_count = out.records.len();
+        let new_skipped: Vec<crate::cache::SkippedCacheEntry> = out
+            .warnings
+            .iter()
+            .filter_map(|w| {
+                let path_str = w.path.to_string_lossy().into_owned();
+                let &(size_bytes, modified_epoch_secs) = entry_meta_by_path.get(&path_str)?;
+                Some(crate::cache::SkippedCacheEntry {
+                    path: path_str,
+                    size_bytes,
+                    modified_epoch_secs,
+                    reason: w.reason.clone(),
+                })
+            })
+            .collect();
         let cache_save_ms =
-            crate::cache::merge_and_checkpoint(&path, out.records, flush_to_disk)?;
+            crate::cache::merge_and_checkpoint(&path, out.records, new_skipped, flush_to_disk)?;
 
         Ok(IngestChunkToCacheData {
             ingested_count,

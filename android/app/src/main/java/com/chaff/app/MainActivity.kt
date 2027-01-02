@@ -78,6 +78,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import com.chaff.app.data.GalleryRepository
 import com.chaff.app.model.ActionCandidate
 import com.chaff.app.model.BurstFrameCandidate
@@ -95,6 +97,7 @@ import com.chaff.app.service.ScanForegroundService
 import com.chaff.app.ui.ChaffIcons
 import com.chaff.app.ui.ChaffTheme
 import com.chaff.app.worker.AutoFetchScheduler
+import com.chaff.app.worker.AutoFetchStatus
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -151,6 +154,9 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     var autoFetchThresholdMb by remember {
         mutableStateOf(AutoFetchScheduler.getNotifyThresholdMb(context))
     }
+    var autoFetchStatus by remember {
+        mutableStateOf(AutoFetchScheduler.loadStatus(context))
+    }
     var isApplyingAction by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf<DashboardSummary?>(null) }
     var lastAppliedCompletion by remember { mutableStateOf(0L) }
@@ -187,6 +193,26 @@ private fun ChaffRootApp(repository: GalleryRepository) {
             summary = nextSummary
             burstWinnerOverrides = emptyMap()
             lastAppliedCompletion = serviceState.completedVersion
+        }
+    }
+
+    val testWorkInfos by remember(context) {
+        WorkManager.getInstance(context)
+            .getWorkInfosForUniqueWorkFlow(AutoFetchScheduler.TEST_WORK_NAME)
+    }.collectAsState(initial = emptyList())
+
+    val isTestRunning = testWorkInfos.any {
+        it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING
+    }
+
+    LaunchedEffect(testWorkInfos) {
+        val latest = testWorkInfos.firstOrNull() ?: return@LaunchedEffect
+        if (latest.state.isFinished) {
+            autoFetchStatus = AutoFetchScheduler.loadStatus(context)
+            val refreshed = repository.loadLastScan()
+            if (refreshed != null) {
+                summary = refreshed
+            }
         }
     }
 
@@ -348,6 +374,8 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 options = options,
                 autoFetchEnabled = autoFetchEnabled,
                 autoFetchThresholdMb = autoFetchThresholdMb,
+                autoFetchStatus = autoFetchStatus,
+                isAutoFetchTestRunning = isTestRunning,
                 summary = summary,
                 isScanning = isScanning,
                 scanProgress = scanProgress,
@@ -368,6 +396,13 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 onAutoFetchThresholdChange = { mb ->
                     autoFetchThresholdMb = mb
                     AutoFetchScheduler.setNotifyThresholdMb(context, mb)
+                },
+                onTestAutoFetchNow = {
+                    AutoFetchScheduler.saveScanOptions(context, options)
+                    AutoFetchScheduler.enqueueImmediateTest(context)
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Running Auto-Fetch test in background...")
+                    }
                 },
                 onScanClick = { triggerGalleryScan(options) },
                 onCancelScanClick = { cancelActiveScan() },
@@ -653,6 +688,8 @@ private fun DashboardScreen(
     options: ScanOptions,
     autoFetchEnabled: Boolean,
     autoFetchThresholdMb: Long,
+    autoFetchStatus: AutoFetchStatus,
+    isAutoFetchTestRunning: Boolean,
     summary: DashboardSummary?,
     isScanning: Boolean,
     scanProgress: ScanProgressState?,
@@ -662,6 +699,7 @@ private fun DashboardScreen(
     onOptionsChange: (ScanOptions) -> Unit,
     onAutoFetchChange: (Boolean) -> Unit,
     onAutoFetchThresholdChange: (Long) -> Unit,
+    onTestAutoFetchNow: () -> Unit,
     onScanClick: () -> Unit,
     onCancelScanClick: () -> Unit,
     onDismissBatteryTip: () -> Unit,
@@ -745,7 +783,12 @@ private fun DashboardScreen(
                                 text = if (summary == null) {
                                     "Tap below to analyse MediaStore photos locally"
                                 } else {
-                                    "${summary.scannedFiles} photos scanned · ${summary.protectedCount} protected"
+                                    val base = "${summary.scannedFiles} photos scanned · ${summary.protectedCount} protected"
+                                    if (summary.skippedUnsupportedCount > 0) {
+                                        "$base · ${summary.skippedUnsupportedCount} unsupported skipped"
+                                    } else {
+                                        base
+                                    }
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -837,9 +880,12 @@ private fun DashboardScreen(
                 options = options,
                 autoFetchEnabled = autoFetchEnabled,
                 autoFetchThresholdMb = autoFetchThresholdMb,
+                autoFetchStatus = autoFetchStatus,
+                isAutoFetchTestRunning = isAutoFetchTestRunning,
                 onOptionsChange = onOptionsChange,
                 onAutoFetchChange = onAutoFetchChange,
                 onAutoFetchThresholdChange = onAutoFetchThresholdChange,
+                onTestAutoFetchNow = onTestAutoFetchNow,
             )
         }
 
@@ -948,9 +994,12 @@ private fun ScanControlsSection(
     options: ScanOptions,
     autoFetchEnabled: Boolean,
     autoFetchThresholdMb: Long,
+    autoFetchStatus: AutoFetchStatus,
+    isAutoFetchTestRunning: Boolean,
     onOptionsChange: (ScanOptions) -> Unit,
     onAutoFetchChange: (Boolean) -> Unit,
     onAutoFetchThresholdChange: (Long) -> Unit,
+    onTestAutoFetchNow: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1055,6 +1104,32 @@ private fun ScanControlsSection(
                         checked = autoFetchEnabled,
                         onCheckedChange = onAutoFetchChange,
                     )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (isAutoFetchTestRunning) {
+                            "Auto-fetch running..."
+                        } else {
+                            AutoFetchScheduler.formatStatusLine(autoFetchStatus)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(
+                        onClick = onTestAutoFetchNow,
+                        enabled = !isAutoFetchTestRunning,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text("Test Now", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
 
                 if (autoFetchEnabled) {

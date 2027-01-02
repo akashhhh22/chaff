@@ -15,6 +15,7 @@ import com.chaff.app.model.SmartBucket
 import com.chaff.app.model.SocialAppFilter
 import com.chaff.app.model.SocialSubGroupFilter
 import com.chaff.app.worker.AutoFetchScheduler
+import com.chaff.app.worker.AutoFetchStatus
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -963,5 +964,99 @@ class ChaffAppVerificationTest {
             "build.gradle.kts must depend on androidx.work:work-runtime-ktx:2.10.0",
             gradleSrc.contains("androidx.work:work-runtime-ktx:2.10.0"),
         )
+    }
+
+    @Test
+    fun fix_mediastore_mime_filter_and_skipped_unsupported_count() {
+        val repoCandidates = listOf(
+            File("src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+            File("app/src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+        )
+        val repoSrc = repoCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "queryMediaStoreEntries must filter MIME_TYPE IN ('image/jpeg', 'image/png', 'image/webp')",
+            repoSrc.contains("MIME_TYPE") &&
+                repoSrc.contains("image/jpeg") &&
+                repoSrc.contains("image/png") &&
+                repoSrc.contains("image/webp"),
+        )
+        assertTrue(
+            "queryMediaStoreEntries must filter SIZE > 0",
+            repoSrc.contains("SIZE} > 0"),
+        )
+
+        val summary = DashboardSummary(
+            runId = "skip-test",
+            scannedFiles = 120,
+            faceShieldedCount = 4,
+            protectedCount = 12,
+            totalReclaimableBytes = 4_000_000L,
+            warningsCount = 0,
+            byBucket = SmartBucket.entries.associateWith { emptyList() },
+            skippedUnsupportedCount = 775,
+        )
+        val tempDir = Files.createTempDirectory("chaff_skip_count").toFile()
+        try {
+            val store = LastScanStore(File(tempDir, "chaff_last_scan.json"))
+            store.save(summary)
+            val reloaded = store.load()
+            assertEquals(775, reloaded?.skippedUnsupportedCount)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fix_auto_fetch_status_formatting_and_test_now_policy() {
+        assertEquals(
+            "Not run yet",
+            AutoFetchScheduler.formatStatusLine(AutoFetchStatus(), nowEpochSecs = 10_000L),
+        )
+        assertEquals(
+            "Last auto-fetch: just now · 1 new photo",
+            AutoFetchScheduler.formatStatusLine(
+                AutoFetchStatus(lastRunEpochSecs = 9_990L, lastNewPhotosCount = 1),
+                nowEpochSecs = 10_000L,
+            ),
+        )
+        assertEquals(
+            "Last auto-fetch: 5m ago · 12 new photos",
+            AutoFetchScheduler.formatStatusLine(
+                AutoFetchStatus(lastRunEpochSecs = 9_700L, lastNewPhotosCount = 12),
+                nowEpochSecs = 10_000L,
+            ),
+        )
+        assertEquals(
+            "Last auto-fetch: 2h ago · 0 new photos",
+            AutoFetchScheduler.formatStatusLine(
+                AutoFetchStatus(lastRunEpochSecs = 2_800L, lastNewPhotosCount = 0),
+                nowEpochSecs = 10_000L,
+            ),
+        )
+        assertEquals(
+            "Last auto-fetch: 3d ago · 4 new photos",
+            AutoFetchScheduler.formatStatusLine(
+                AutoFetchStatus(lastRunEpochSecs = 1_000_000L - 3 * 86_400L, lastNewPhotosCount = 4),
+                nowEpochSecs = 1_000_000L,
+            ),
+        )
+
+        val workerCandidates = listOf(
+            File("src/main/java/com/chaff/app/worker/IncrementalScanWorker.kt"),
+            File("app/src/main/java/com/chaff/app/worker/IncrementalScanWorker.kt"),
+        )
+        val workerSrc = workerCandidates.first { it.exists() }.readText()
+        assertTrue(workerSrc.contains("KEY_LAST_RUN_EPOCH_SECS"))
+        assertTrue(workerSrc.contains("KEY_LAST_NEW_PHOTOS_COUNT"))
+        assertTrue(workerSrc.contains("KEY_LAST_RESULT_SUMMARY"))
+        assertTrue(workerSrc.contains("enqueueImmediateTest"))
+
+        val mainCandidates = listOf(
+            File("src/main/java/com/chaff/app/MainActivity.kt"),
+            File("app/src/main/java/com/chaff/app/MainActivity.kt"),
+        )
+        val mainSrc = mainCandidates.first { it.exists() }.readText()
+        assertTrue(mainSrc.contains("Test Now"))
+        assertTrue(mainSrc.contains("enqueueImmediateTest"))
     }
 }

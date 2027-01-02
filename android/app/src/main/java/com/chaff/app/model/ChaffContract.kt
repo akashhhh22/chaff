@@ -201,6 +201,7 @@ data class DashboardSummary(
     val byBucket: Map<SmartBucket, List<ActionCandidate>>,
     val socialItems: List<SocialCandidate> = emptyList(),
     val burstGroups: List<BurstGroupCandidate> = emptyList(),
+    val skippedUnsupportedCount: Int = 0,
     val timings: ScanTimings? = null,
 ) {
     fun bucketBytes(bucket: SmartBucket): Long =
@@ -764,6 +765,7 @@ object ChaffContract {
             .put("protected_count", summary.protectedCount)
             .put("total_reclaimable_bytes", summary.totalReclaimableBytes)
             .put("warnings_count", summary.warningsCount)
+            .put("skipped_unsupported_count", summary.skippedUnsupportedCount)
             .put("by_bucket", bucketsObj)
             .put("social_items", socialArr)
             .put("burst_groups", burstsArr)
@@ -852,6 +854,7 @@ object ChaffContract {
             byBucket = grouped,
             socialItems = socialItems,
             burstGroups = burstGroups,
+            skippedUnsupportedCount = root.optInt("skipped_unsupported_count", 0).coerceAtLeast(0),
             timings = timings,
         )
     }

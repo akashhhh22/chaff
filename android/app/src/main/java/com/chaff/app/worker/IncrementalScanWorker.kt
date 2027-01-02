@@ -17,6 +17,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.chaff.app.MainActivity
 import com.chaff.app.R
 import com.chaff.app.data.GalleryRepository
@@ -39,25 +40,45 @@ class IncrementalScanWorker(
 
     override suspend fun doWork(): Result {
         val ctx = applicationContext
-        if (!AutoFetchScheduler.isEnabled(ctx)) {
+        val isManualTest = inputData.getBoolean(AutoFetchScheduler.KEY_IS_MANUAL_TEST, false)
+        if (!isManualTest && !AutoFetchScheduler.isEnabled(ctx)) {
             return Result.success()
         }
         if (!hasReadMediaPermission(ctx)) {
+            AutoFetchScheduler.recordRun(
+                context = ctx,
+                runEpochSecs = System.currentTimeMillis() / 1000L,
+                newPhotosCount = 0,
+                summary = "Skipped: photo permission not granted",
+            )
             return Result.success()
         }
         if (ScanForegroundService.uiState.value.isScanning) {
-            AutoFetchScheduler.scheduleNext(ctx)
+            if (AutoFetchScheduler.isEnabled(ctx)) {
+                AutoFetchScheduler.scheduleNext(ctx)
+            }
             return Result.success()
         }
 
         val repository = GalleryRepository.fromContext(ctx)
         val previousBytes = repository.loadLastScan()?.totalReclaimableBytes ?: 0L
         val options = AutoFetchScheduler.loadScanOptions(ctx)
+        var ingestedNewCount = 0
 
         return try {
             val updated = repository.scanDeviceGalleryIncrementally(
                 options = options,
                 onProgress = {},
+                onIngestedCount = { ingestedNewCount = it },
+            )
+            val nowSecs = System.currentTimeMillis() / 1000L
+            AutoFetchScheduler.recordRun(
+                context = ctx,
+                runEpochSecs = nowSecs,
+                newPhotosCount = ingestedNewCount,
+                summary = "${updated.scannedFiles} scanned · ${
+                    ChaffContract.formatBytes(updated.totalReclaimableBytes)
+                } reclaimable",
             )
             val thresholdMb = AutoFetchScheduler.getNotifyThresholdMb(ctx)
             if (AutoFetchScheduler.shouldNotifyNewClutter(
@@ -70,11 +91,17 @@ class IncrementalScanWorker(
                 postQuietClutterNotification(ctx, deltaBytes, updated.totalReclaimableBytes)
             }
             Result.success()
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
             repository.flushCacheCheckpointBlocking()
+            AutoFetchScheduler.recordRun(
+                context = ctx,
+                runEpochSecs = System.currentTimeMillis() / 1000L,
+                newPhotosCount = ingestedNewCount,
+                summary = err.message ?: "Auto-fetch failed",
+            )
             Result.retry()
         } finally {
-            if (AutoFetchScheduler.isEnabled(ctx)) {
+            if (!isManualTest && AutoFetchScheduler.isEnabled(ctx)) {
                 AutoFetchScheduler.scheduleNext(ctx)
             }
         }
@@ -151,18 +178,79 @@ class IncrementalScanWorker(
     }
 }
 
+data class AutoFetchStatus(
+    val lastRunEpochSecs: Long = 0L,
+    val lastNewPhotosCount: Int = 0,
+    val lastResultSummary: String = "",
+)
+
 object AutoFetchScheduler {
     const val UNIQUE_WORK_NAME = "chaff_auto_fetch_new_photos"
+    const val TEST_WORK_NAME = "chaff_auto_fetch_new_photos_test"
+    const val KEY_IS_MANUAL_TEST = "is_manual_test"
     const val DEFAULT_THRESHOLD_MB = 50L
     val THRESHOLD_OPTIONS_MB = listOf(25L, 50L, 100L)
 
     private const val PREFS_NAME = "chaff_auto_fetch_prefs"
     private const val KEY_ENABLED = "auto_fetch_enabled"
     private const val KEY_THRESHOLD_MB = "auto_fetch_notify_threshold_mb"
+    private const val KEY_LAST_RUN_EPOCH_SECS = "auto_fetch_last_run_epoch_secs"
+    private const val KEY_LAST_NEW_PHOTOS_COUNT = "auto_fetch_last_new_photos_count"
+    private const val KEY_LAST_RESULT_SUMMARY = "auto_fetch_last_result_summary"
     private const val KEY_FACE_SHIELD = "opt_face_shield"
     private const val KEY_MEME_THRESHOLD = "opt_meme_threshold"
     private const val KEY_SCREENSHOT_TTL = "opt_screenshot_ttl"
     private const val KEY_GHOST_DIET = "opt_ghost_diet"
+
+    fun formatStatusLine(
+        status: AutoFetchStatus,
+        nowEpochSecs: Long = System.currentTimeMillis() / 1000L,
+    ): String {
+        if (status.lastRunEpochSecs <= 0L) return "Not run yet"
+        val elapsed = (nowEpochSecs - status.lastRunEpochSecs).coerceAtLeast(0L)
+        val relative = when {
+            elapsed < 60L -> "just now"
+            elapsed < 3_600L -> "${elapsed / 60L}m ago"
+            elapsed < 86_400L -> "${elapsed / 3_600L}h ago"
+            else -> "${elapsed / 86_400L}d ago"
+        }
+        val noun = if (status.lastNewPhotosCount == 1) "photo" else "photos"
+        return "Last auto-fetch: $relative · ${status.lastNewPhotosCount} new $noun"
+    }
+
+    fun recordRun(
+        context: Context,
+        runEpochSecs: Long,
+        newPhotosCount: Int,
+        summary: String,
+    ) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_RUN_EPOCH_SECS, runEpochSecs)
+            .putInt(KEY_LAST_NEW_PHOTOS_COUNT, newPhotosCount.coerceAtLeast(0))
+            .putString(KEY_LAST_RESULT_SUMMARY, summary)
+            .apply()
+    }
+
+    fun loadStatus(context: Context): AutoFetchStatus {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return AutoFetchStatus(
+            lastRunEpochSecs = prefs.getLong(KEY_LAST_RUN_EPOCH_SECS, 0L),
+            lastNewPhotosCount = prefs.getInt(KEY_LAST_NEW_PHOTOS_COUNT, 0),
+            lastResultSummary = prefs.getString(KEY_LAST_RESULT_SUMMARY, "").orEmpty(),
+        )
+    }
+
+    fun enqueueImmediateTest(context: Context) {
+        val request = OneTimeWorkRequestBuilder<IncrementalScanWorker>()
+            .setInputData(workDataOf(KEY_IS_MANUAL_TEST to true))
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            TEST_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request,
+        )
+    }
 
     fun shouldNotifyNewClutter(
         previousBytes: Long,

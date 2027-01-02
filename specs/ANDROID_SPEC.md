@@ -94,8 +94,9 @@ flowchart LR
    - Therefore, ALL full-range unsigned 64-bit identifiers and perceptual hashes crossing the JNI JSON boundary (`MediaItemDto.id`, `MemeAssessmentDto.media_id`, `PerceptualHashDto.dhash`, `PerceptualHashDto.phash`, `PlannedUriAction.media_id`, and `ScannedItemSummary.media_id`) MUST be serialized as lossless decimal strings (e.g., `"18446744073709551615"`) and parsed from strings without precision loss.
 3. **Equivalence Invariant**:
    - Partitioning any gallery into arbitrary chunks for `ingest_chunk_json` followed by `finalize_plan_json` MUST produce the exact same `ActionPlan` and `ScanGalleryData` as single-shot `scan_gallery_json`.
-4. **Rust-Owned Incremental On-Device Cache (`cache_path`, e.g., `filesDir/chaff_ingest_cache.v3.json`, `schema_version = 3`)**:
+4. **Rust-Owned Incremental On-Device Cache (`cache_path`, e.g., `filesDir/chaff_ingest_cache.v3.json`, `schema_version = 4` with clean `v3` fallback)**:
    - Rust (`crates/chaff-ffi`) owns reading, merging, pruning, and atomically checkpointing the incremental ingestion cache directly at `cache_path` passed by Kotlin. Kotlin MUST NOT load or pass multi-megabyte cached `IngestedRecord` JSON strings through `org.json.JSONObject`.
+   - Records unchanged unreadable/unsupported files (`ScanWarning`) inside `skipped: Vec<SkippedCacheEntry>` (`path`, `size_bytes`, `modified_epoch_secs`, `reason`) so repeat scans treat them as cache hits instead of re-decoding them.
    - `nativeDiffCache(cachePath, entriesJson)` computes size-multiplicity `needs_exact_hash` flags and returns ONLY uncached/changed entry indices, `cache_hits`, and `cache_load_ms`.
    - `nativeIngestChunkToCache(cachePath, chunkJson)` ingests a batch on the bounded `rayon` pool, merges results into the Rust-managed cache, checkpoints atomically (`<cache_path>.tmp` → rename), and returns ONLY counts, warnings, and timing telemetry (`io_exif_ms`, `decode_ms`, `resize_and_features_ms`, `cache_save_ms`).
 
