@@ -504,9 +504,39 @@ fn e2e_synthetic_phone_gallery_full_pipeline_and_lifecycle() {
         now_secs - 3_600,
     );
 
-    // 2. 2-photo camera burst (sharp vs. blurred, 1s apart)
-    let burst_sharp_rgb = synth_natural_photo(640, 480, 500);
-    let burst_blur_rgb = synth_box_blur(&burst_sharp_rgb, 6);
+    // 2. 2-photo camera burst (sharp vs. blurred, 1s apart, asymmetric natural-style scene with crisp subject)
+    let mut burst_sharp_rgb = RgbImage::new(640, 480);
+    for y in 0..480u32 {
+        let fy = f64::from(y) / 480.0;
+        for x in 0..640u32 {
+            let fx = f64::from(x) / 640.0;
+            let hill = 0.45 + 0.14 * (fx * 3.1 + 0.4).sin() - 0.08 * (fx * 5.7).cos();
+            let (mut r, mut g, mut b) = if fy < hill {
+                (90.0 + fx * 60.0, 145.0 + fy * 70.0, 215.0 - fx * 30.0)
+            } else if fx > 0.28 && fx < 0.68 && fy > 0.36 && fy < 0.80 {
+                (175.0 - (fy - 0.36) * 80.0, 125.0 + (fx - 0.28) * 60.0, 82.0)
+            } else {
+                (55.0 + fx * 45.0, 95.0 + fy * 55.0, 48.0 + fx * 30.0)
+            };
+            let in_subject = x > 180 && x < 435 && y > 175 && y < 380;
+            if in_subject {
+                let fine = if ((x / 2) + (y / 2)).is_multiple_of(2) { 26.0 } else { -26.0 };
+                r += fine;
+                g += fine;
+                b += fine;
+            }
+            burst_sharp_rgb.put_pixel(
+                x,
+                y,
+                Rgb([
+                    r.clamp(16.0, 238.0) as u8,
+                    g.clamp(16.0, 238.0) as u8,
+                    b.clamp(16.0, 238.0) as u8,
+                ]),
+            );
+        }
+    }
+    let burst_blur_rgb = synth_box_blur(&burst_sharp_rgb, 3);
     let burst_sharp_path = gallery.write_with_mtime(
         "DCIM/Camera/PXL_burst_sharp.jpg",
         &encode_jpeg_with_exif(&burst_sharp_rgb, 92, "2026:12:29 12:00:00"),
@@ -635,7 +665,21 @@ fn e2e_synthetic_phone_gallery_full_pipeline_and_lifecycle() {
     assert_eq!(scan_res.warnings[0].path, corrupt_path);
 
     assert_eq!(scan_res.report.exact_duplicates, 1);
-    assert_eq!(scan_res.report.burst_rejects, 1);
+    let b_s = scan_res.items.iter().find(|i| i.path == burst_sharp_path).unwrap();
+    let b_b = scan_res.items.iter().find(|i| i.path == burst_blur_path).unwrap();
+    assert_eq!(
+        scan_res.report.burst_rejects,
+        1,
+        "burst d={} p={} ts_s={} ts_b={} origin=({:?},{:?}) exif=({:?},{:?})",
+        b_s.perceptual_hash.dhash_distance(&b_b.perceptual_hash),
+        b_s.perceptual_hash.phash_distance(&b_b.perceptual_hash),
+        b_s.effective_capture_timestamp(),
+        b_b.effective_capture_timestamp(),
+        b_s.origin,
+        b_b.origin,
+        b_s.exif.as_ref().and_then(|e| e.captured_at_unix_secs),
+        b_b.exif.as_ref().and_then(|e| e.captured_at_unix_secs),
+    );
     assert_eq!(scan_res.report.memes, 1);
     assert_eq!(scan_res.report.pocket_dark, 1);
     assert_eq!(scan_res.report.expired_screenshots, 1);

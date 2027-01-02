@@ -254,6 +254,8 @@ pub struct MediaItem {
     pub path: PathBuf,
     pub byte_size: u64,
     pub modified_at_unix_secs: u64,
+    #[serde(default)]
+    pub date_taken_at_unix_secs: Option<u64>,
     pub dimensions: (u32, u32),
     pub origin: FolderOrigin,
     pub exif: Option<CameraExif>,
@@ -281,6 +283,7 @@ impl MediaItem {
             path,
             byte_size,
             modified_at_unix_secs,
+            date_taken_at_unix_secs: None,
             dimensions,
             origin,
             exif,
@@ -288,6 +291,22 @@ impl MediaItem {
             perceptual_hash,
             protection_locks: BTreeSet::new(),
         }
+    }
+
+    /// Builder helper setting platform catalog `DATE_TAKEN` epoch seconds (`REQ-DUP-003`).
+    #[must_use]
+    pub const fn with_date_taken(mut self, date_taken_unix_secs: u64) -> Self {
+        self.date_taken_at_unix_secs = Some(date_taken_unix_secs);
+        self
+    }
+
+    /// Capture timestamp following `EXIF DateTimeOriginal -> MediaStore DATE_TAKEN -> DATE_MODIFIED` (`REQ-DUP-003`).
+    pub fn effective_capture_timestamp(&self) -> u64 {
+        self.exif
+            .as_ref()
+            .and_then(|e| e.captured_at_unix_secs)
+            .or(self.date_taken_at_unix_secs)
+            .unwrap_or(self.modified_at_unix_secs)
     }
 
     /// Attaches a [`ProtectionLock`] to this item (`REQ-TYPE-004`).

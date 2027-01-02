@@ -13,8 +13,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{
-    QualityScore, cluster_and_judge_bursts, cluster_exact_duplicates, cluster_near_duplicates,
-    score_quality_from_preview,
+    BurstCluster, QualityScore, cluster_and_judge_bursts, cluster_exact_duplicates,
+    cluster_near_duplicates, score_quality_from_preview,
 };
 use crate::config::ChaffConfig;
 use crate::diet::plan_diet_candidates;
@@ -84,6 +84,8 @@ pub struct ScanEntryInput {
     pub content_uri: Option<String>,
     pub size_bytes: Option<u64>,
     pub modified_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub date_taken_epoch_secs: Option<u64>,
     pub precomputed_face_score: Option<ConfidenceScore>,
     #[serde(default = "default_needs_exact_hash")]
     pub needs_exact_hash: bool,
@@ -119,12 +121,14 @@ pub struct ScanReport {
 }
 
 /// Complete output of Phase 1 streaming gallery scan and multi-stage planning (`REQ-ARCH-003`, `REQ-AND-004`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanResult {
     pub items: Vec<MediaItem>,
     pub meme_assessments: BTreeMap<MediaId, MemeAssessment>,
     #[serde(default)]
     pub social_classifications: BTreeMap<MediaId, SocialClassification>,
+    #[serde(default)]
+    pub burst_groups: Vec<BurstCluster>,
     pub content_uris: BTreeMap<MediaId, String>,
     pub report: ScanReport,
     pub plan: ActionPlan,
@@ -385,7 +389,7 @@ fn ingest_entry(
         config,
         active_detector,
     );
-    let item = MediaItem::new(
+    let mut item = MediaItem::new(
         id,
         path.to_path_buf(),
         effective_size,
@@ -396,6 +400,7 @@ fn ingest_entry(
         blake3_hash,
         perceptual_hash,
     );
+    item.date_taken_at_unix_secs = entry.date_taken_epoch_secs;
 
     // REQ-ARCH-003: explicitly drop the decoded bitmap and shared preview inside the rayon worker closure.
     drop(shared_preview);
@@ -445,6 +450,7 @@ pub fn scan_and_plan(
             content_uri: None,
             size_bytes: None,
             modified_epoch_secs: None,
+            date_taken_epoch_secs: None,
             precomputed_face_score: None,
             needs_exact_hash: true,
         })
@@ -537,6 +543,7 @@ pub fn finalize_ingested_records(
             rec.item.blake3_hash,
             rec.item.perceptual_hash,
         );
+        item.date_taken_at_unix_secs = rec.item.date_taken_at_unix_secs;
         if rec.item.has_protection_lock(ProtectionLock::UserPinned) {
             item.add_protection_lock(ProtectionLock::UserPinned);
         }
@@ -834,6 +841,7 @@ pub fn finalize_ingested_records(
         items,
         meme_assessments: meme_by_id,
         social_classifications,
+        burst_groups: burst_clusters,
         content_uris,
         report,
         plan,

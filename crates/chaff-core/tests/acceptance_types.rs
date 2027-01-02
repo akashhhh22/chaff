@@ -910,7 +910,10 @@ fn edge_chaff_config_defaults_match_spec() {
     assert_eq!(cfg.preview_max_edge, 256);
     assert_eq!(cfg.near_dup_max_dhash_distance, 8);
     assert_eq!(cfg.near_dup_max_phash_distance, 10);
-    assert_eq!(cfg.burst_window_secs, 3);
+    assert_eq!(cfg.burst_window_secs, 8);
+    assert_eq!(cfg.burst_max_span_secs, 30);
+    assert_eq!(cfg.burst_max_dhash_distance, 10);
+    assert_eq!(cfg.burst_max_phash_distance, 10);
     assert_eq!(cfg.screenshot_ttl_secs, 86_400);
     assert_eq!(cfg.meme_score_threshold.get(), 70);
     assert_eq!(cfg.face_shield_min_confidence.get(), 60);

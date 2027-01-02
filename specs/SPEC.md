@@ -126,12 +126,18 @@ All two-phase workflow payloads MUST be serializable (`serde`) and deterministic
 4. Connected near-duplicate clusters elect one `CanonicalOriginal` preferring highest pixel resolution (`width * height`), then `FolderOrigin` priority (`Camera` over `WhatsApp`), then largest byte size / sharpest score.
 
 ### `REQ-DUP-003` — Burst "Best-Shot" Judge
-1. Detect camera bursts: sequences of `>= 2` `FolderOrigin::Camera` (or optical-EXIF) shots captured within `burst_window_secs` (default `3` seconds) whose perceptual hashes satisfy near-similarity (`dhash_distance <= 14` or `phash_distance <= 14`).
-2. Score each frame with a deterministic `BurstQualityScore`:
-   - **Center-crop Laplacian sharpness** (weight `0.55`): variance of 3x3 discrete Laplacian `[0, 1, 0; 1, -4, 1; 0, 1, 0]` over the central 50% width x 50% height region;
-   - **Resolution score** (weight `0.25`): normalized `width * height` relative to the highest-resolution frame in the burst;
-   - **Exposure balance** (weight `0.20`): mid-tone histogram balance penalizing dark underexposure (`mean_luma < 45`) and highlight clipping (`luma >= 248` ratio).
-3. Assign `ProtectionLock::BurstWinner` to the top-scoring frame and schedule unlocked inferior burst frames for `ActionKind::TrashBurstInferior`.
+1. **Timestamp Precedence**: Determine each frame's capture timestamp strictly in order:
+   1. `EXIF DateTimeOriginal` (`CameraExif::captured_at_unix_secs`);
+   2. `MediaStore DATE_TAKEN` (`MediaItem::date_taken_at_unix_secs`, epoch seconds);
+   3. `DATE_MODIFIED` (`MediaItem::modified_at_unix_secs`).
+2. **Bounded Clustering (No Unbounded Chaining)**: Detect camera bursts among `FolderOrigin::Camera` or optical-EXIF frames requiring BOTH:
+   - **Time proximity**: adjacent gap `<= 8s` (`burst_window_secs = 8`) AND total burst span `last_ts - first_ts <= 30s` (`burst_max_span_secs = 30`); AND
+   - **Dual-hash visual similarity**: `dhash_distance <= 10` (`burst_max_dhash_distance = 10`) **AND** `phash_distance <= 10` (`burst_max_phash_distance = 10`) against the burst anchor frame.
+3. **Scoring Weights**: Score each frame deterministically normalized against the burst cluster maxima:
+   - **Center-crop Laplacian sharpness** (weight `0.60`): variance of 3x3 discrete Laplacian `[0, 1, 0; 1, -4, 1; 0, 1, 0]` over the central 50% width x 50% height region;
+   - **Exposure balance** (weight `0.25`): mid-tone histogram balance penalizing dark underexposure (`mean_luma < 55`) and highlight/shadow clipping (`luma >= 248` / `luma <= 8`);
+   - **Resolution score** (weight `0.15`): normalized `width * height` relative to the highest-resolution frame in the burst.
+4. **Winner & Full Group Reporting**: Assign `ProtectionLock::BurstWinner` to the top-scoring frame, emit full burst group details (suggested winner + all siblings with scores and plain-language reasons such as `"Sharpest focus · Best exposure"`), and allow interactive user winner override in the dedicated Android **Bursts** review screen (with `0` items pre-selected for deletion by default).
 
 ---
 

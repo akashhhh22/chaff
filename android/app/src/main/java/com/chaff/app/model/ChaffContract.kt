@@ -107,7 +107,46 @@ data class GalleryInputEntry(
     val contentUri: String,
     val sizeBytes: Long,
     val modifiedEpochSecs: Long,
+    val dateTakenEpochSecs: Long? = null,
 )
+
+data class BurstFrameCandidate(
+    val mediaId: String,
+    val path: String,
+    val contentUri: String,
+    val byteSize: Long,
+    val timestampSecs: Long,
+    val scorePct: Int,
+    val centerSharpness: Double,
+    val exposureScore: Double,
+    val pixelCount: Long,
+    val isSuggestedWinner: Boolean,
+    val isProtected: Boolean,
+    val reason: String,
+)
+
+data class BurstGroupCandidate(
+    val groupId: String,
+    val suggestedWinnerMediaId: String,
+    val suggestedWinnerUri: String?,
+    val reason: String,
+    val spanSecs: Long,
+    val frames: List<BurstFrameCandidate>,
+) {
+    fun effectiveWinnerUri(overrides: Map<String, String>): String? {
+        val chosen = overrides[groupId]
+        if (chosen != null && frames.any { it.contentUri == chosen }) {
+            return chosen
+        }
+        return suggestedWinnerUri ?: frames.firstOrNull { it.isSuggestedWinner }?.contentUri
+            ?: frames.firstOrNull()?.contentUri
+    }
+
+    fun isUserOverridden(overrides: Map<String, String>): Boolean {
+        val chosen = overrides[groupId] ?: return false
+        return chosen != suggestedWinnerUri && frames.any { it.contentUri == chosen }
+    }
+}
 
 data class ScanOptions(
     val faceShieldEnabled: Boolean = true,
@@ -161,20 +200,33 @@ data class DashboardSummary(
     val warningsCount: Int,
     val byBucket: Map<SmartBucket, List<ActionCandidate>>,
     val socialItems: List<SocialCandidate> = emptyList(),
+    val burstGroups: List<BurstGroupCandidate> = emptyList(),
     val timings: ScanTimings? = null,
 ) {
     fun bucketBytes(bucket: SmartBucket): Long =
-        if (bucket == SmartBucket.SOCIAL) {
-            socialItems.sumOf { it.byteSize }
-        } else {
-            byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
+        when (bucket) {
+            SmartBucket.SOCIAL -> socialItems.sumOf { it.byteSize }
+            SmartBucket.BURSTS -> if (burstGroups.isNotEmpty()) {
+                burstGroups.sumOf { group ->
+                    val winner = group.effectiveWinnerUri(emptyMap())
+                    group.frames.filter { it.contentUri != winner && !it.isProtected }
+                        .sumOf { it.byteSize }
+                }
+            } else {
+                byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
+            }
+            else -> byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
         }
 
     fun bucketCount(bucket: SmartBucket): Int =
-        if (bucket == SmartBucket.SOCIAL) {
-            socialItems.size
-        } else {
-            byBucket[bucket].orEmpty().size
+        when (bucket) {
+            SmartBucket.SOCIAL -> socialItems.size
+            SmartBucket.BURSTS -> if (burstGroups.isNotEmpty()) {
+                burstGroups.size
+            } else {
+                byBucket[bucket].orEmpty().size
+            }
+            else -> byBucket[bucket].orEmpty().size
         }
 }
 
@@ -269,16 +321,28 @@ object ChaffContract {
         }
     }
 
+    /**
+     * Switches the active winner for a burst group without pre-selecting any sibling for deletion.
+     * Removes the newly crowned winner from [currentSelected] if it happened to be checked.
+     */
+    fun swapBurstWinner(
+        currentOverrides: Map<String, String>,
+        currentSelected: Set<String>,
+        groupId: String,
+        newWinnerUri: String,
+    ): Pair<Map<String, String>, Set<String>> =
+        (currentOverrides + (groupId to newWinnerUri)) to (currentSelected - newWinnerUri)
+
     fun buildEntriesJson(entries: List<GalleryInputEntry>): String {
         val arr = JSONArray()
         for (entry in entries) {
-            arr.put(
-                JSONObject()
-                    .put("path", entry.path)
-                    .put("content_uri", entry.contentUri)
-                    .put("size_bytes", entry.sizeBytes)
-                    .put("modified_epoch_secs", entry.modifiedEpochSecs),
-            )
+            val obj = JSONObject()
+                .put("path", entry.path)
+                .put("content_uri", entry.contentUri)
+                .put("size_bytes", entry.sizeBytes)
+                .put("modified_epoch_secs", entry.modifiedEpochSecs)
+            entry.dateTakenEpochSecs?.let { obj.put("date_taken_epoch_secs", it) }
+            arr.put(obj)
         }
         return arr.toString()
     }
@@ -366,6 +430,7 @@ object ChaffContract {
                 .put("content_uri", entry.contentUri)
                 .put("size_bytes", entry.sizeBytes)
                 .put("modified_epoch_secs", entry.modifiedEpochSecs)
+            entry.dateTakenEpochSecs?.let { obj.put("date_taken_epoch_secs", it) }
             entriesArray.put(obj)
         }
 
@@ -388,14 +453,14 @@ object ChaffContract {
         val entriesArray = JSONArray()
         for (pending in batch) {
             val entry = pending.entry
-            entriesArray.put(
-                JSONObject()
-                    .put("path", entry.path)
-                    .put("content_uri", entry.contentUri)
-                    .put("size_bytes", entry.sizeBytes)
-                    .put("modified_epoch_secs", entry.modifiedEpochSecs)
-                    .put("needs_exact_hash", pending.needsExactHash),
-            )
+            val obj = JSONObject()
+                .put("path", entry.path)
+                .put("content_uri", entry.contentUri)
+                .put("size_bytes", entry.sizeBytes)
+                .put("modified_epoch_secs", entry.modifiedEpochSecs)
+                .put("needs_exact_hash", pending.needsExactHash)
+            entry.dateTakenEpochSecs?.let { obj.put("date_taken_epoch_secs", it) }
+            entriesArray.put(obj)
         }
 
         // Always compute face_confidence during ingestion so cached records adapt dynamically
@@ -460,6 +525,7 @@ object ChaffContract {
 
         val socialJson = data.optJSONArray("social_items") ?: JSONArray()
         val socialItems = parseSocialItemsArray(socialJson)
+        val burstGroups = parseBurstGroupsArray(data.optJSONArray("burst_groups") ?: JSONArray())
 
         DashboardSummary(
             runId = data.optString("run_id", ""),
@@ -470,7 +536,55 @@ object ChaffContract {
             warningsCount = report.optInt("warnings_count", 0),
             byBucket = grouped,
             socialItems = socialItems,
+            burstGroups = burstGroups,
         )
+    }
+
+    private fun parseBurstGroupsArray(arr: JSONArray): List<BurstGroupCandidate> {
+        val out = ArrayList<BurstGroupCandidate>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val framesJson = obj.optJSONArray("frames") ?: JSONArray()
+            val frames = ArrayList<BurstFrameCandidate>(framesJson.length())
+            for (j in 0 until framesJson.length()) {
+                val f = framesJson.optJSONObject(j) ?: continue
+                val uri = f.optString("content_uri", "")
+                if (uri.isBlank()) continue
+                frames.add(
+                    BurstFrameCandidate(
+                        mediaId = f.optString("media_id", j.toString()),
+                        path = f.optString("path", ""),
+                        contentUri = uri,
+                        byteSize = f.optLong("byte_size", 0L).coerceAtLeast(0L),
+                        timestampSecs = f.optLong("timestamp_secs", 0L),
+                        scorePct = f.optInt("score_pct", 0).coerceIn(0, 100),
+                        centerSharpness = f.optDouble("center_sharpness", 0.0),
+                        exposureScore = f.optDouble("exposure_score", 0.0),
+                        pixelCount = f.optLong("pixel_count", 0L).coerceAtLeast(0L),
+                        isSuggestedWinner = f.optBoolean("is_suggested_winner", false),
+                        isProtected = f.optBoolean("is_protected", false),
+                        reason = f.optString("reason", ""),
+                    ),
+                )
+            }
+            if (frames.size < 2) continue
+            val winnerUriRaw = if (obj.isNull("suggested_winner_uri")) {
+                ""
+            } else {
+                obj.optString("suggested_winner_uri", "")
+            }
+            out.add(
+                BurstGroupCandidate(
+                    groupId = obj.optString("group_id", "burst-$i"),
+                    suggestedWinnerMediaId = obj.optString("suggested_winner_media_id", ""),
+                    suggestedWinnerUri = winnerUriRaw.ifBlank { null },
+                    reason = obj.optString("reason", "Best overall score"),
+                    spanSecs = obj.optLong("span_secs", 0L).coerceAtLeast(0L),
+                    frames = frames,
+                ),
+            )
+        }
+        return out
     }
 
     private fun parseStringList(arr: JSONArray?): List<String> {
@@ -612,6 +726,37 @@ object ChaffContract {
             socialArr.put(obj)
         }
 
+        val burstsArr = JSONArray()
+        for (group in summary.burstGroups) {
+            val framesArr = JSONArray()
+            for (f in group.frames) {
+                framesArr.put(
+                    JSONObject()
+                        .put("media_id", f.mediaId)
+                        .put("path", f.path)
+                        .put("content_uri", f.contentUri)
+                        .put("byte_size", f.byteSize)
+                        .put("timestamp_secs", f.timestampSecs)
+                        .put("score_pct", f.scorePct)
+                        .put("center_sharpness", f.centerSharpness)
+                        .put("exposure_score", f.exposureScore)
+                        .put("pixel_count", f.pixelCount)
+                        .put("is_suggested_winner", f.isSuggestedWinner)
+                        .put("is_protected", f.isProtected)
+                        .put("reason", f.reason),
+                )
+            }
+            burstsArr.put(
+                JSONObject()
+                    .put("group_id", group.groupId)
+                    .put("suggested_winner_media_id", group.suggestedWinnerMediaId)
+                    .put("suggested_winner_uri", group.suggestedWinnerUri ?: JSONObject.NULL)
+                    .put("reason", group.reason)
+                    .put("span_secs", group.spanSecs)
+                    .put("frames", framesArr),
+            )
+        }
+
         val out = JSONObject()
             .put("run_id", summary.runId)
             .put("scanned_files", summary.scannedFiles)
@@ -621,6 +766,7 @@ object ChaffContract {
             .put("warnings_count", summary.warningsCount)
             .put("by_bucket", bucketsObj)
             .put("social_items", socialArr)
+            .put("burst_groups", burstsArr)
 
         summary.timings?.let { t ->
             out.put(
@@ -694,6 +840,7 @@ object ChaffContract {
         }
 
         val socialItems = parseSocialItemsArray(root.optJSONArray("social_items") ?: JSONArray())
+        val burstGroups = parseBurstGroupsArray(root.optJSONArray("burst_groups") ?: JSONArray())
 
         return DashboardSummary(
             runId = root.optString("run_id", ""),
@@ -704,6 +851,7 @@ object ChaffContract {
             warningsCount = root.optInt("warnings_count", 0),
             byBucket = grouped,
             socialItems = socialItems,
+            burstGroups = burstGroups,
             timings = timings,
         )
     }

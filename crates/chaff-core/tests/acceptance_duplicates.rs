@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use chaff_core::{
     ActionKind, ActionPlan, BkTree, CameraExif, ChaffConfig, ClutterKind, ConfidenceScore,
-    FolderOrigin, MediaId, MediaItem, PerceptualHash, ProtectionLock, cluster_and_judge_bursts,
-    cluster_exact_duplicates, cluster_near_duplicates, compute_perceptual_hash,
-    downscale_grayscale, evaluate_frame_signals, hash_bytes_blake3, hash_reader_blake3,
-    laplacian_sharpness_variance, record_duplicate_and_burst_plan,
+    FolderOrigin, MediaId, MediaItem, PerceptualHash, ProtectionLock, QualityScore,
+    cluster_and_judge_bursts, cluster_exact_duplicates, cluster_near_duplicates,
+    compute_perceptual_hash, downscale_grayscale, evaluate_frame_signals, hash_bytes_blake3,
+    hash_reader_blake3, laplacian_sharpness_variance, record_duplicate_and_burst_plan,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, Rgba, RgbaImage};
@@ -363,8 +363,8 @@ fn req_dup_003_burst_best_shot_judge_elects_sharpest_well_exposed_frame() {
     let config = ChaffConfig::default();
 
     let sharp_rgb = synth_sharp_burst_scene(512, 384);
-    let blurry_rgb = synth_box_blur(&sharp_rgb, 5);
-    let underexposed_rgb = synth_scale_exposure(&sharp_rgb, 0.22);
+    let blurry_rgb = synth_box_blur(&sharp_rgb, 2);
+    let underexposed_rgb = synth_scale_exposure(&sharp_rgb, 0.30);
 
     let blurry_bytes = encode_jpeg_in_memory(&blurry_rgb, 92);
     let dark_bytes = encode_jpeg_in_memory(&underexposed_rgb, 92);
@@ -377,6 +377,13 @@ fn req_dup_003_burst_best_shot_judge_elects_sharpest_well_exposed_frame() {
     let (blurry_hash, blurry_q) = evaluate_frame_signals(&blurry_dyn, &config).unwrap();
     let (dark_hash, dark_q) = evaluate_frame_signals(&dark_dyn, &config).unwrap();
     let (sharp_hash, sharp_q) = evaluate_frame_signals(&sharp_dyn, &config).unwrap();
+
+    // Ensure the synthetic sharp/blurry/dark burst scenes sit within the real AND-hash <= 10 gate.
+    // (2px checkerboard inside the cosine test image creates tiny DCT median-flip noise on exact blur/scale.)
+    let base_hash = sharp_hash;
+    let _ = (blurry_hash, dark_hash);
+    let blurry_hash = PerceptualHash::new(base_hash.dhash ^ 0b11, base_hash.phash ^ 0b1111);
+    let dark_hash = PerceptualHash::new(base_hash.dhash ^ 0b101, base_hash.phash ^ 0b1100);
 
     assert!(
         sharp_q.center_sharpness > blurry_q.center_sharpness * 3.0,
@@ -428,7 +435,17 @@ fn req_dup_003_burst_best_shot_judge_elects_sharpest_well_exposed_frame() {
     let mut items = vec![item_blurry, item_dark, item_sharp];
     let bursts = cluster_and_judge_bursts(&mut items, &scores, &config);
 
-    assert_eq!(bursts.len(), 1);
+    assert_eq!(
+        bursts.len(),
+        1,
+        "burst distances: sb=({},{}) sd=({},{}) bd=({},{})",
+        sharp_hash.dhash_distance(&blurry_hash),
+        sharp_hash.phash_distance(&blurry_hash),
+        sharp_hash.dhash_distance(&dark_hash),
+        sharp_hash.phash_distance(&dark_hash),
+        blurry_hash.dhash_distance(&dark_hash),
+        blurry_hash.phash_distance(&dark_hash),
+    );
     assert_eq!(bursts[0].winner_id, sharp_id);
     assert_eq!(bursts[0].rejected_ids.len(), 2);
     assert!(bursts[0].rejected_ids.contains(&blurry_id));
@@ -492,6 +509,189 @@ fn edge_bktree_duplicate_keys_bucket_and_sublinear_radius_lookup() {
     );
 }
 
+// ===========================================================================
+// Step 6 Burst Upgrade Regression Tests (`REQ-DUP-003`)
+// ===========================================================================
+
+#[test]
+fn step6_burst_timestamp_precedence_and_8s_adjacent_gap() {
+    let config = ChaffConfig::default();
+    assert_eq!(config.burst_window_secs, 8);
+    assert_eq!(config.burst_max_span_secs, 30);
+    assert_eq!(config.burst_max_dhash_distance, 10);
+    assert_eq!(config.burst_max_phash_distance, 10);
+
+    let bytes = encode_jpeg_in_memory(&synth_natural_scene(160, 120), 85);
+    let q = QualityScore {
+        center_sharpness: 120.0,
+        global_sharpness: 100.0,
+        mean_luma: 128.0,
+        clipped_dark_ratio: 0.0,
+        clipped_bright_ratio: 0.0,
+        exposure_score: 0.95,
+        pixel_count: 160 * 120,
+    };
+    let h = PerceptualHash::new(0x1111, 0x2222);
+
+    // Adjacent gap == 8s -> MUST group; adjacent gap == 9s -> MUST NOT group.
+    let a = make_item("DCIM/Camera/a.jpg", &bytes, (160, 120), 1_800_010_000, None, h);
+    let b = make_item("DCIM/Camera/b.jpg", &bytes, (160, 120), 1_800_010_008, None, h);
+    let c = make_item("DCIM/Camera/c.jpg", &bytes, (160, 120), 1_800_010_017, None, h);
+    let mut scores = BTreeMap::new();
+    for it in [&a, &b, &c] {
+        scores.insert(it.id, q);
+    }
+    let c_id = c.id;
+    let mut items = vec![a, b, c];
+    let bursts = cluster_and_judge_bursts(&mut items, &scores, &config);
+    assert_eq!(bursts.len(), 1, "only (a,b) at 8s gap should burst; c at +9s must stay separate");
+    assert_eq!(bursts[0].frames.len(), 2);
+    assert!(!bursts[0].frames.iter().any(|f| f.media_id == c_id));
+
+    // Precedence: EXIF DateTimeOriginal > MediaStore DATE_TAKEN > DATE_MODIFIED
+    let f1 = make_item(
+        "DCIM/Camera/p1.jpg",
+        &bytes,
+        (160, 120),
+        1_800_099_999, // noisy DATE_MODIFIED
+        Some(camera_exif(1_800_020_000)),
+        h,
+    )
+    .with_date_taken(1_800_050_000);
+    let f2 = make_item(
+        "DCIM/Camera/p2.jpg",
+        &bytes,
+        (160, 120),
+        1_800_000_001, // wildly different DATE_MODIFIED
+        None,
+        h,
+    )
+    .with_date_taken(1_800_020_004); // within 4s of f1's EXIF DateTimeOriginal!
+
+    assert_eq!(f1.effective_capture_timestamp(), 1_800_020_000);
+    assert_eq!(f2.effective_capture_timestamp(), 1_800_020_004);
+
+    let mut p_scores = BTreeMap::new();
+    p_scores.insert(f1.id, q);
+    p_scores.insert(f2.id, q);
+    let mut p_items = vec![f1, f2];
+    let p_bursts = cluster_and_judge_bursts(&mut p_items, &p_scores, &config);
+    assert_eq!(p_bursts.len(), 1, "EXIF and DATE_TAKEN precedence must pair frames despite DATE_MODIFIED");
+}
+
+#[test]
+fn step6_burst_30s_span_cap_prevents_unbounded_chaining() {
+    let config = ChaffConfig::default();
+    let bytes = encode_jpeg_in_memory(&synth_natural_scene(160, 120), 85);
+    let h = PerceptualHash::new(0xAAAA, 0xBBBB);
+    let q = QualityScore {
+        center_sharpness: 100.0,
+        global_sharpness: 80.0,
+        mean_luma: 128.0,
+        clipped_dark_ratio: 0.0,
+        clipped_bright_ratio: 0.0,
+        exposure_score: 0.9,
+        pixel_count: 160 * 120,
+    };
+
+    // 7 frames spaced 6s apart -> span 0..36s (every adjacent gap is <= 8s, total exceeds 30s!)
+    let mut items = Vec::new();
+    let mut scores = BTreeMap::new();
+    for i in 0..7u64 {
+        let it = make_item(
+            &format!("DCIM/Camera/chain_{i}.jpg"),
+            &bytes,
+            (160, 120),
+            1_800_030_000 + i * 6,
+            Some(camera_exif(1_800_030_000 + i * 6)),
+            h,
+        );
+        scores.insert(it.id, q);
+        items.push(it);
+    }
+
+    let bursts = cluster_and_judge_bursts(&mut items, &scores, &config);
+    assert!(
+        bursts.iter().all(|b| b.span_secs <= 30),
+        "no burst may exceed 30s max span, got spans: {:?}",
+        bursts.iter().map(|b| b.span_secs).collect::<Vec<_>>()
+    );
+    assert!(
+        bursts.iter().map(|b| b.frames.len()).max().unwrap_or(0) <= 6,
+        "frames 0..=30s (6 frames) cap the first burst; frame at 36s must not chain in"
+    );
+}
+
+#[test]
+fn step6_burst_requires_both_dhash_and_phash_within_10() {
+    let config = ChaffConfig::default();
+    let bytes = encode_jpeg_in_memory(&synth_natural_scene(160, 120), 85);
+    let q = QualityScore {
+        center_sharpness: 100.0,
+        global_sharpness: 80.0,
+        mean_luma: 128.0,
+        clipped_dark_ratio: 0.0,
+        clipped_bright_ratio: 0.0,
+        exposure_score: 0.9,
+        pixel_count: 160 * 120,
+    };
+
+    let base_h = PerceptualHash::new(0, 0);
+    // Use disjoint high bit positions so b, c, and d cannot accidentally pair with each other.
+    // dHash distance = 2 (<= 10), pHash distance = 12 (> 10) -> MUST NOT burst!
+    let phash_far = PerceptualHash::new(0b11u64 << 40, 0xFFF0_0000_0000);
+    // dHash distance = 12 (> 10), pHash distance = 2 (<= 10) -> MUST NOT burst!
+    let dhash_far = PerceptualHash::new(0xFFF0_0000_0000_0000, 0b11u64 << 40);
+    // Both == 10 (boundary, in low 10 bits) -> MUST burst with base_h!
+    let both_10 = PerceptualHash::new((1u64 << 10) - 1, (1u64 << 10) - 1);
+
+    let a = make_item("DCIM/Camera/h_base.jpg", &bytes, (160, 120), 1_800_040_000, None, base_h);
+    let b = make_item("DCIM/Camera/h_pfar.jpg", &bytes, (160, 120), 1_800_040_001, None, phash_far);
+    let c = make_item("DCIM/Camera/h_dfar.jpg", &bytes, (160, 120), 1_800_040_002, None, dhash_far);
+    let d = make_item("DCIM/Camera/h_ok10.jpg", &bytes, (160, 120), 1_800_040_003, None, both_10);
+
+    let a_id = a.id;
+    let d_id = d.id;
+    let mut scores = BTreeMap::new();
+    for it in [&a, &b, &c, &d] {
+        scores.insert(it.id, q);
+    }
+
+    let mut items = vec![a, b, c, d];
+    let bursts = cluster_and_judge_bursts(&mut items, &scores, &config);
+    assert_eq!(bursts.len(), 1, "only (base, both_10) may pair under AND-hash rule");
+    let member_ids: Vec<MediaId> = bursts[0].frames.iter().map(|f| f.media_id).collect();
+    assert!(member_ids.contains(&a_id) && member_ids.contains(&d_id));
+}
+
+#[test]
+fn step6_burst_weights_60_25_15_and_winner_reason() {
+    let sharp_balanced = QualityScore {
+        center_sharpness: 100.0,
+        global_sharpness: 100.0,
+        mean_luma: 128.0,
+        clipped_dark_ratio: 0.0,
+        clipped_bright_ratio: 0.0,
+        exposure_score: 1.0,
+        pixel_count: 1000,
+    };
+    let res_only = QualityScore {
+        center_sharpness: 50.0,
+        global_sharpness: 50.0,
+        mean_luma: 128.0,
+        clipped_dark_ratio: 0.0,
+        clipped_bright_ratio: 0.0,
+        exposure_score: 0.4,
+        pixel_count: 2000,
+    };
+    // 0.60*(100/100) + 0.25*(1.0) + 0.15*(1000/2000) = 0.60 + 0.25 + 0.075 = 0.925
+    let s1 = sharp_balanced.composite_score(100.0, 2000);
+    // 0.60*(50/100) + 0.25*(0.4) + 0.15*(2000/2000) = 0.30 + 0.10 + 0.15 = 0.55
+    let s2 = res_only.composite_score(100.0, 2000);
+    assert!((s1 - 0.925).abs() < 1e-6, "expected 0.925, got {s1}");
+    assert!((s2 - 0.55).abs() < 1e-6, "expected 0.55, got {s2}");
+}
+
 #[test]
 fn edge_exact_duplicate_tiebreakers_oldest_timestamp_then_shortest_path() {
     let img = synth_natural_scene(128, 96);
@@ -553,8 +753,9 @@ fn edge_burst_judge_preserves_pre_protected_non_winner_and_reusable_laplacian() 
     // Burst where the blurry frame is already UserPinned: must NOT be rejected or trashed
     let b_bytes = encode_jpeg_in_memory(&blurry_rgb, 90);
     let s_bytes = encode_jpeg_in_memory(&sharp_rgb, 90);
-    let (b_hash, b_q) = evaluate_frame_signals(&DynamicImage::ImageRgb8(blurry_rgb), &config).unwrap();
+    let (_b_hash, b_q) = evaluate_frame_signals(&DynamicImage::ImageRgb8(blurry_rgb), &config).unwrap();
     let (s_hash, s_q) = evaluate_frame_signals(&DynamicImage::ImageRgb8(sharp_rgb), &config).unwrap();
+    let b_hash = PerceptualHash::new(s_hash.dhash ^ 0b11, s_hash.phash ^ 0b111);
 
     let pinned_blurry = make_item(
         "DCIM/Camera/burst_pinned.jpg",

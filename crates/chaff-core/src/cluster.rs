@@ -95,8 +95,8 @@ pub struct QualityScore {
 }
 
 impl QualityScore {
-    /// Computes weighted burst composite score (`0.55` center sharpness + `0.25` resolution + `0.20` exposure)
-    /// normalized against the burst cluster maxima (`REQ-DUP-003`).
+    /// Computes weighted burst composite score (`0.60` center sharpness + `0.25` exposure balance +
+    /// `0.15` resolution) normalized against the burst cluster maxima (`REQ-DUP-003`).
     pub fn composite_score(&self, max_center_sharpness: f64, max_pixel_count: u64) -> f64 {
         let norm_sharp = if max_center_sharpness > f64::EPSILON {
             (self.center_sharpness / max_center_sharpness).clamp(0.0, 1.0)
@@ -108,12 +108,26 @@ impl QualityScore {
         } else {
             0.0
         };
-        0.55 * norm_sharp + 0.25 * norm_res + 0.20 * self.exposure_score.clamp(0.0, 1.0)
+        0.60 * norm_sharp + 0.25 * self.exposure_score.clamp(0.0, 1.0) + 0.15 * norm_res
     }
 }
 
+/// Per-frame score and plain-language explanation inside a [`BurstCluster`] (`REQ-DUP-003`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BurstFrameScore {
+    pub media_id: MediaId,
+    pub timestamp_secs: u64,
+    pub composite_score: f64,
+    pub score_pct: u8,
+    pub center_sharpness: f64,
+    pub exposure_score: f64,
+    pub pixel_count: u64,
+    pub is_suggested_winner: bool,
+    pub reason: String,
+}
+
 /// Elected winner and non-winners for a rapid-fire camera burst cluster (`REQ-DUP-003`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BurstCluster {
     /// Elected sharpest, best-exposed frame (`ProtectionLock::BurstWinner` attached).
     pub winner_id: MediaId,
@@ -121,6 +135,15 @@ pub struct BurstCluster {
     pub rejected_ids: Vec<MediaId>,
     /// Non-winner frames retained because they already held another `ProtectionLock`.
     pub protected_retained_ids: Vec<MediaId>,
+    /// Total elapsed seconds (`last_ts - first_ts`) spanned by this burst (`<= 30s`).
+    #[serde(default)]
+    pub span_secs: u64,
+    /// Plain-language reason explaining why the suggested winner beat siblings.
+    #[serde(default)]
+    pub winner_reason: String,
+    /// All burst frames (suggested winner + siblings) sorted chronologically.
+    #[serde(default)]
+    pub frames: Vec<BurstFrameScore>,
 }
 
 /// Computes deterministic [`QualityScore`] from a compact grayscale preview (`REQ-DUP-003`).
@@ -193,10 +216,7 @@ pub fn evaluate_frame_signals(
 }
 
 fn effective_timestamp(item: &MediaItem) -> u64 {
-    item.exif
-        .as_ref()
-        .and_then(|e| e.captured_at_unix_secs)
-        .unwrap_or(item.modified_at_unix_secs)
+    item.effective_capture_timestamp()
 }
 
 fn has_optical_exif(item: &MediaItem) -> bool {
@@ -359,15 +379,48 @@ pub fn cluster_near_duplicates(
     clusters
 }
 
-/// Clusters rapid-fire camera bursts within `config.burst_window_secs` and perceptual similarity
-/// via `BkTree` + connected components, elects 1 `ProtectionLock::BurstWinner` per burst using
-/// [`QualityScore`], and marks unlocked non-winners as burst rejects (`REQ-DUP-003`).
+fn build_winner_reason(winner: &QualityScore, runner_up: Option<&QualityScore>) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(other) = runner_up {
+        if winner.center_sharpness > other.center_sharpness * 1.05 {
+            parts.push("Sharpest focus");
+        }
+        if winner.exposure_score > other.exposure_score + 0.03 {
+            parts.push("Best exposure");
+        }
+        if winner.pixel_count > other.pixel_count {
+            parts.push("Highest resolution");
+        }
+    }
+    if parts.is_empty() {
+        parts.push("Best overall score");
+    }
+    parts.join(" · ")
+}
+
+fn build_sibling_reason(frame: &QualityScore, winner: &QualityScore) -> String {
+    if winner.center_sharpness > frame.center_sharpness * 1.10 {
+        "Softer focus".to_owned()
+    } else if winner.exposure_score > frame.exposure_score + 0.05 {
+        "Poorer exposure".to_owned()
+    } else if winner.pixel_count > frame.pixel_count {
+        "Lower resolution".to_owned()
+    } else {
+        "Similar burst frame".to_owned()
+    }
+}
+
+/// Clusters rapid-fire camera bursts requiring BOTH bounded time proximity (`<= burst_window_secs`
+/// adjacent gap AND `<= burst_max_span_secs` total span — no unbounded Union-Find chaining) AND
+/// dual-hash similarity (`dHash <= burst_max_dhash_distance` AND `pHash <= burst_max_phash_distance`).
+/// Elects 1 `ProtectionLock::BurstWinner` per burst using `0.60` center sharpness + `0.25` exposure
+/// + `0.15` resolution (`REQ-DUP-003`).
 pub fn cluster_and_judge_bursts(
     items: &mut [MediaItem],
     quality_scores: &BTreeMap<MediaId, QualityScore>,
     config: &ChaffConfig,
 ) -> Vec<BurstCluster> {
-    let eligible_indices: Vec<usize> = items
+    let mut eligible_indices: Vec<usize> = items
         .iter()
         .enumerate()
         .filter(|(_, item)| item.origin == FolderOrigin::Camera || has_optical_exif(item))
@@ -378,46 +431,86 @@ pub fn cluster_and_judge_bursts(
         return Vec::new();
     }
 
-    let mut dhash_tree: BkTree<u64, usize> =
-        BkTree::new(|a: &u64, b: &u64| (*a ^ *b).count_ones());
-    let mut phash_tree: BkTree<u64, usize> =
-        BkTree::new(|a: &u64, b: &u64| (*a ^ *b).count_ones());
-    let mut uf = UnionFind::new(eligible_indices.len());
+    // Sort chronologically using EXIF DateTimeOriginal -> MediaStore DATE_TAKEN -> DATE_MODIFIED.
+    eligible_indices.sort_by(|&ia, &ib| {
+        effective_timestamp(&items[ia])
+            .cmp(&effective_timestamp(&items[ib]))
+            .then_with(|| items[ia].id.cmp(&items[ib].id))
+    });
 
-    for (pos, &item_idx) in eligible_indices.iter().enumerate() {
-        let item = &items[item_idx];
-        let ts = effective_timestamp(item);
-
-        for hit in dhash_tree.search_within(&item.perceptual_hash.dhash, config.burst_max_hash_distance) {
-            let other_pos = *hit.value;
-            let other_ts = effective_timestamp(&items[eligible_indices[other_pos]]);
-            if ts.abs_diff(other_ts) <= config.burst_window_secs {
-                uf.union(pos, other_pos);
-            }
-        }
-        for hit in phash_tree.search_within(&item.perceptual_hash.phash, config.burst_max_hash_distance) {
-            let other_pos = *hit.value;
-            let other_ts = effective_timestamp(&items[eligible_indices[other_pos]]);
-            if ts.abs_diff(other_ts) <= config.burst_window_secs {
-                uf.union(pos, other_pos);
-            }
-        }
-
-        dhash_tree.insert(item.perceptual_hash.dhash, pos);
-        phash_tree.insert(item.perceptual_hash.phash, pos);
+    struct PendingBurst {
+        anchor_hash: PerceptualHash,
+        start_ts: u64,
+        last_ts: u64,
+        members: Vec<usize>,
     }
 
-    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (pos, &item_idx) in eligible_indices.iter().enumerate() {
-        let root = uf.find(pos);
-        components.entry(root).or_default().push(item_idx);
+    let mut active_groups: Vec<PendingBurst> = Vec::new();
+    let mut closed_groups: Vec<Vec<usize>> = Vec::new();
+
+    for item_idx in eligible_indices {
+        let ts = effective_timestamp(&items[item_idx]);
+        let hash = items[item_idx].perceptual_hash;
+
+        // Close groups whose adjacent gap or total span can no longer accept `ts`.
+        let mut still_active = Vec::with_capacity(active_groups.len());
+        for group in active_groups {
+            let gap_ok = ts.saturating_sub(group.last_ts) <= config.burst_window_secs;
+            let span_ok = ts.saturating_sub(group.start_ts) <= config.burst_max_span_secs;
+            if gap_ok && span_ok {
+                still_active.push(group);
+            } else {
+                if group.members.len() >= 2 {
+                    closed_groups.push(group.members);
+                }
+            }
+        }
+        active_groups = still_active;
+
+        // Join the first active group whose anchor matches BOTH dHash and pHash thresholds.
+        let mut joined = false;
+        for group in &mut active_groups {
+            let d_dist = hash.dhash_distance(&group.anchor_hash);
+            let p_dist = hash.phash_distance(&group.anchor_hash);
+            if d_dist <= config.burst_max_dhash_distance
+                && p_dist <= config.burst_max_phash_distance
+            {
+                group.last_ts = ts;
+                group.members.push(item_idx);
+                joined = true;
+                break;
+            }
+        }
+
+        if !joined {
+            active_groups.push(PendingBurst {
+                anchor_hash: hash,
+                start_ts: ts,
+                last_ts: ts,
+                members: vec![item_idx],
+            });
+        }
+    }
+
+    for group in active_groups {
+        if group.members.len() >= 2 {
+            closed_groups.push(group.members);
+        }
     }
 
     let mut bursts = Vec::new();
-    for mut group in components.into_values() {
-        if group.len() < 2 {
-            continue;
-        }
+    for mut group in closed_groups {
+        let first_ts = group
+            .iter()
+            .map(|&idx| effective_timestamp(&items[idx]))
+            .min()
+            .unwrap_or(0);
+        let last_ts = group
+            .iter()
+            .map(|&idx| effective_timestamp(&items[idx]))
+            .max()
+            .unwrap_or(0);
+        let span_secs = last_ts.saturating_sub(first_ts);
 
         let mut max_sharpness = 0.0f64;
         let mut max_pixels = 0u64;
@@ -447,6 +540,22 @@ pub fn cluster_and_judge_bursts(
         items[winner_idx].add_protection_lock(ProtectionLock::BurstWinner);
         let winner_id = items[winner_idx].id;
 
+        let default_q = QualityScore {
+            center_sharpness: 0.0,
+            global_sharpness: 0.0,
+            mean_luma: 128.0,
+            clipped_dark_ratio: 0.0,
+            clipped_bright_ratio: 0.0,
+            exposure_score: 0.0,
+            pixel_count: u64::from(items[winner_idx].dimensions.0)
+                * u64::from(items[winner_idx].dimensions.1),
+        };
+        let winner_q = quality_scores.get(&winner_id).copied().unwrap_or(default_q);
+        let runner_up_q = group
+            .get(1)
+            .and_then(|&idx| quality_scores.get(&items[idx].id).copied());
+        let winner_reason = build_winner_reason(&winner_q, runner_up_q.as_ref());
+
         let mut rejected_ids = Vec::new();
         let mut protected_retained_ids = Vec::new();
         for &idx in &group[1..] {
@@ -457,10 +566,53 @@ pub fn cluster_and_judge_bursts(
             }
         }
 
+        let mut frames: Vec<BurstFrameScore> = group
+            .iter()
+            .map(|&idx| {
+                let it = &items[idx];
+                let q = quality_scores.get(&it.id).copied().unwrap_or(QualityScore {
+                    center_sharpness: 0.0,
+                    global_sharpness: 0.0,
+                    mean_luma: 128.0,
+                    clipped_dark_ratio: 0.0,
+                    clipped_bright_ratio: 0.0,
+                    exposure_score: 0.0,
+                    pixel_count: u64::from(it.dimensions.0) * u64::from(it.dimensions.1),
+                });
+                let composite = q.composite_score(max_sharpness, max_pixels);
+                let is_winner = it.id == winner_id;
+                let reason = if is_winner {
+                    winner_reason.clone()
+                } else {
+                    build_sibling_reason(&q, &winner_q)
+                };
+                BurstFrameScore {
+                    media_id: it.id,
+                    timestamp_secs: effective_timestamp(it),
+                    composite_score: composite,
+                    score_pct: (composite * 100.0).round().clamp(0.0, 100.0) as u8,
+                    center_sharpness: q.center_sharpness,
+                    exposure_score: q.exposure_score,
+                    pixel_count: q.pixel_count,
+                    is_suggested_winner: is_winner,
+                    reason,
+                }
+            })
+            .collect();
+
+        frames.sort_by(|a, b| {
+            a.timestamp_secs
+                .cmp(&b.timestamp_secs)
+                .then_with(|| a.media_id.cmp(&b.media_id))
+        });
+
         bursts.push(BurstCluster {
             winner_id,
             rejected_ids,
             protected_retained_ids,
+            span_secs,
+            winner_reason,
+            frames,
         });
     }
 

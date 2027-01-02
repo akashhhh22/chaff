@@ -17,7 +17,7 @@ pub mod social;
 
 pub use bktree::{BkMatch, BkTree};
 pub use cluster::{
-    BurstCluster, DuplicateCluster, QualityScore, cluster_and_judge_bursts,
+    BurstCluster, BurstFrameScore, DuplicateCluster, QualityScore, cluster_and_judge_bursts,
     cluster_exact_duplicates, cluster_near_duplicates, evaluate_frame_signals,
     record_duplicate_and_burst_plan, score_image_quality,
 };

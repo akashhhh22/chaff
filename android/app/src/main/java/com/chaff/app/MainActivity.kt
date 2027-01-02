@@ -77,6 +77,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.chaff.app.data.GalleryRepository
 import com.chaff.app.model.ActionCandidate
+import com.chaff.app.model.BurstFrameCandidate
+import com.chaff.app.model.BurstGroupCandidate
 import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
 import com.chaff.app.model.ScanOptions
@@ -147,6 +149,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
 
     var activeBucket by remember { mutableStateOf<SmartBucket?>(null) }
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var burstWinnerOverrides by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var pendingTrashUris by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
     var pendingDietCandidates by remember { mutableStateOf<List<ActionCandidate>>(emptyList()) }
 
@@ -172,6 +175,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                     },
                 )
                 summary = data
+                burstWinnerOverrides = emptyMap()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
@@ -221,10 +225,19 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                     list.filterNot { it.contentUri in movedUris }
                 }
                 val updatedSocial = prev.socialItems.filterNot { it.contentUri in movedUris }
+                val updatedBursts = prev.burstGroups.mapNotNull { group ->
+                    val remaining = group.frames.filterNot { it.contentUri in movedUris }
+                    if (remaining.size < 2) {
+                        null
+                    } else {
+                        group.copy(frames = remaining)
+                    }
+                }
                 prev.copy(
                     totalReclaimableBytes = (prev.totalReclaimableBytes - removedPlanBytes).coerceAtLeast(0L),
                     byBucket = updatedMap,
                     socialItems = updatedSocial,
+                    burstGroups = updatedBursts,
                 )
             }
             val reclaimed = moved.sumOf { it.second }
@@ -334,7 +347,53 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     }
 
     val currentBucket = activeBucket
-    if (currentBucket == SmartBucket.SOCIAL) {
+    if (currentBucket == SmartBucket.BURSTS && summary?.burstGroups?.isNotEmpty() == true) {
+        val bursts = summary?.burstGroups.orEmpty()
+        BurstsReviewSheet(
+            burstGroups = bursts,
+            winnerOverrides = burstWinnerOverrides,
+            selectedUris = selectedUris,
+            isApplying = isApplyingAction,
+            repository = repository,
+            onToggleUri = { uri ->
+                selectedUris = if (uri in selectedUris) selectedUris - uri else selectedUris + uri
+            },
+            onSetWinner = { groupId, newWinnerUri ->
+                val (nextOverrides, nextSelected) = ChaffContract.swapBurstWinner(
+                    currentOverrides = burstWinnerOverrides,
+                    currentSelected = selectedUris,
+                    groupId = groupId,
+                    newWinnerUri = newWinnerUri,
+                )
+                burstWinnerOverrides = nextOverrides
+                selectedUris = nextSelected
+            },
+            onDismiss = {
+                if (!isApplyingAction) {
+                    activeBucket = null
+                }
+            },
+            onConfirmTrash = { chosen ->
+                if (chosen.isEmpty()) return@BurstsReviewSheet
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            "Android 11+ (API 30) is required for MediaStore batch Trash requests.",
+                        )
+                    }
+                    return@BurstsReviewSheet
+                }
+                val uris = chosen.map { Uri.parse(it.contentUri) }
+                isApplyingAction = true
+                pendingTrashUris = chosen.map { it.contentUri to it.byteSize }
+                val pendingIntent =
+                    MediaStore.createTrashRequest(context.contentResolver, uris, true)
+                trashIntentLauncher.launch(
+                    IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
+                )
+            },
+        )
+    } else if (currentBucket == SmartBucket.SOCIAL) {
         val socialItems = summary?.socialItems.orEmpty()
         SocialReviewSheet(
             items = socialItems,
@@ -955,6 +1014,304 @@ private fun SmartBucketRow(
                     text = if (count == 1) "1 item" else "$count items",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BurstsReviewSheet(
+    burstGroups: List<BurstGroupCandidate>,
+    winnerOverrides: Map<String, String>,
+    selectedUris: Set<String>,
+    isApplying: Boolean,
+    repository: GalleryRepository,
+    onToggleUri: (String) -> Unit,
+    onSetWinner: (String, String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmTrash: (List<BurstFrameCandidate>) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val allFrames = remember(burstGroups) { burstGroups.flatMap { it.frames } }
+    val selectedFrames = remember(allFrames, selectedUris) {
+        allFrames.filter { it.contentUri in selectedUris }
+    }
+    val selectedBytes = remember(selectedFrames) { selectedFrames.sumOf { it.byteSize } }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column {
+                Text(
+                    text = "Bursts",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "${burstGroups.size} burst${if (burstGroups.size == 1) "" else "s"} · ${selectedFrames.size} selected · ${
+                        ChaffContract.formatBytes(selectedBytes)
+                    } (0 pre-selected by default)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(420.dp),
+            ) {
+                items(burstGroups, key = { it.groupId }) { group ->
+                    val activeWinnerUri = group.effectiveWinnerUri(winnerOverrides)
+                    val overridden = group.isUserOverridden(winnerOverrides)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${group.frames.size} frames · ${group.spanSecs}s",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        text = if (overridden) "Best chosen by you" else group.reason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                items(group.frames, key = { it.contentUri }) { frame ->
+                                    val isWinner = frame.contentUri == activeWinnerUri
+                                    BurstFrameTile(
+                                        frame = frame,
+                                        isActiveWinner = isWinner,
+                                        isOverridden = overridden && isWinner,
+                                        isSelectedForTrash = frame.contentUri in selectedUris,
+                                        repository = repository,
+                                        onToggleTrash = { onToggleUri(frame.contentUri) },
+                                        onSetBest = { onSetWinner(group.groupId, frame.contentUri) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !isApplying,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(0.36f),
+                ) {
+                    Text("Cancel")
+                }
+
+                Button(
+                    onClick = { onConfirmTrash(selectedFrames) },
+                    enabled = selectedFrames.isNotEmpty() && !isApplying,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(0.64f),
+                ) {
+                    Text(
+                        text = "Move Selected to 30-Day Trash",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BurstFrameTile(
+    frame: BurstFrameCandidate,
+    isActiveWinner: Boolean,
+    isOverridden: Boolean,
+    isSelectedForTrash: Boolean,
+    repository: GalleryRepository,
+    onToggleTrash: () -> Unit,
+    onSetBest: () -> Unit,
+) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, frame.contentUri) {
+        value = repository.loadThumbnail(frame.contentUri)
+    }
+
+    val shape = RoundedCornerShape(10.dp)
+    val borderColor = when {
+        isActiveWinner -> MaterialTheme.colorScheme.primary
+        isSelectedForTrash -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.outline
+    }
+
+    Column(
+        modifier = Modifier.size(width = 136.dp, height = 212.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(136.dp)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(
+                    width = if (isActiveWinner || isSelectedForTrash) 2.5.dp else 1.dp,
+                    color = borderColor,
+                    shape = shape,
+                )
+                .clickable(enabled = !isActiveWinner && !frame.isProtected, onClick = onToggleTrash),
+        ) {
+            val loaded = bitmap
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded.asImageBitmap(),
+                    contentDescription = frame.reason,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = ChaffIcons.BurstFrames,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+
+            // Score badge (top-left)
+            Surface(
+                color = Color.Black.copy(alpha = 0.68f),
+                shape = RoundedCornerShape(bottomEnd = 8.dp),
+                modifier = Modifier.align(Alignment.TopStart),
+            ) {
+                Text(
+                    text = "${frame.scorePct}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+
+            // Winner badge or trash checkbox (top-right)
+            if (!isActiveWinner && !frame.isProtected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (isSelectedForTrash) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                Color.Black.copy(alpha = 0.45f)
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isSelectedForTrash) {
+                        Icon(
+                            imageVector = ChaffIcons.Check,
+                            contentDescription = "Selected for trash",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = Color.Black.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(topEnd = 8.dp),
+                modifier = Modifier.align(Alignment.BottomStart),
+            ) {
+                Text(
+                    text = ChaffContract.formatBytes(frame.byteSize),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        if (isActiveWinner) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (isOverridden) "Best (Selected)" else "Suggested Best",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+            }
+            Text(
+                text = frame.reason,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                text = frame.reason,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            OutlinedButton(
+                onClick = onSetBest,
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth().height(30.dp),
+            ) {
+                Text(
+                    text = "Set as Best",
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
                 )
             }
         }

@@ -299,6 +299,7 @@ class GalleryRepository(
             MediaStore.Images.Media.DATA,
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.DATE_TAKEN,
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             projection.add(MediaStore.Images.Media.IS_TRASHED)
@@ -323,6 +324,7 @@ class GalleryRepository(
             val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
             val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
             val modCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+            val takenCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
@@ -331,6 +333,12 @@ class GalleryRepository(
 
                 val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
                 val modified = cursor.getLong(modCol).coerceAtLeast(0L)
+                val dateTakenSecs = if (takenCol >= 0 && !cursor.isNull(takenCol)) {
+                    val millis = cursor.getLong(takenCol)
+                    if (millis > 0L) millis / 1000L else null
+                } else {
+                    null
+                }
                 val uri = ContentUris.withAppendedId(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                     id,
@@ -342,6 +350,7 @@ class GalleryRepository(
                         contentUri = uri,
                         sizeBytes = size,
                         modifiedEpochSecs = modified,
+                        dateTakenEpochSecs = dateTakenSecs,
                     ),
                 )
             }

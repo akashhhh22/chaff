@@ -278,6 +278,7 @@ fn req_and_004_mediastore_batch_scan_maps_content_uris_and_honors_face_scores_wi
                 content_uri: meme_uri.clone(),
                 size_bytes: Some(meme_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 500),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: None,
             },
             AndroidMediaEntry {
@@ -285,6 +286,7 @@ fn req_and_004_mediastore_batch_scan_maps_content_uris_and_honors_face_scores_wi
                 content_uri: mono_family_uri.clone(),
                 size_bytes: Some(mono_family_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 400),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: None,
             },
             AndroidMediaEntry {
@@ -292,6 +294,7 @@ fn req_and_004_mediastore_batch_scan_maps_content_uris_and_honors_face_scores_wi
                 content_uri: heuristic_family_uri.clone(),
                 size_bytes: Some(portrait_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 300),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: None,
             },
             AndroidMediaEntry {
@@ -299,6 +302,7 @@ fn req_and_004_mediastore_batch_scan_maps_content_uris_and_honors_face_scores_wi
                 content_uri: expired_screen_uri.clone(),
                 size_bytes: Some(screen_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 36 * 3_600),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: None,
             },
         ],
@@ -551,56 +555,64 @@ fn req_and_006_chunked_ingest_and_finalize_matches_single_shot_scan_plan() {
             content_uri: "content://media/external/images/media/601".to_owned(),
             size_bytes: Some(cam_landscape.len() as u64),
             modified_epoch_secs: Some(now_secs - 9_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: wa_exact_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/602".to_owned(),
             size_bytes: Some(cam_landscape.len() as u64),
             modified_epoch_secs: Some(now_secs - 8_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: meme_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/603".to_owned(),
             size_bytes: Some(meme_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 5_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: portrait_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/604".to_owned(),
             size_bytes: Some(portrait_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 4_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: pocket_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/605".to_owned(),
             size_bytes: Some(pocket_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 3_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: screen_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/606".to_owned(),
             size_bytes: Some(screen_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 48 * 3_600),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: bloated_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/607".to_owned(),
             size_bytes: Some(bloated_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 2_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: corrupt_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/608".to_owned(),
             size_bytes: Some(corrupt_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 1_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
     ];
 
@@ -726,6 +738,7 @@ fn req_and_006_cached_records_dynamically_adapt_to_updated_options_and_error_env
                 content_uri: "content://media/external/images/media/701".to_owned(),
                 size_bytes: Some(portrait_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 48 * 3_600),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(false),
             },
             AndroidMediaEntry {
@@ -733,6 +746,7 @@ fn req_and_006_cached_records_dynamically_adapt_to_updated_options_and_error_env
                 content_uri: "content://media/external/images/media/702".to_owned(),
                 size_bytes: Some(screen_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 48 * 3_600),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(false),
             },
         ],
@@ -835,6 +849,7 @@ fn req_and_006_u64_ids_and_perceptual_hashes_serialize_as_lossless_strings_acros
                 content_uri: "content://media/external/images/media/801".to_owned(),
                 size_bytes: Some(meme_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 600),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(false),
             },
             AndroidMediaEntry {
@@ -842,6 +857,7 @@ fn req_and_006_u64_ids_and_perceptual_hashes_serialize_as_lossless_strings_acros
                 content_uri: "content://media/external/images/media/802".to_owned(),
                 size_bytes: Some(portrait_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 500),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(false),
             },
         ],
@@ -954,6 +970,7 @@ fn step1_ingest_chunk_reports_phase_timing_telemetry() {
             content_uri: format!("content://media/external/images/media/{}", 900 + i),
             size_bytes: Some(bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - i * 10),
+            date_taken_epoch_secs: None,
             needs_exact_hash: Some(i % 2 == 0),
         });
     }
@@ -1030,35 +1047,40 @@ fn req_and_006_step2_rust_owned_cache_diff_ingest_finalize_equivalence() {
             content_uri: "content://media/external/images/media/1001".to_owned(),
             size_bytes: Some(cam_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 9_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: meme_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/1002".to_owned(),
             size_bytes: Some(meme_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 5_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: portrait_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/1003".to_owned(),
             size_bytes: Some(portrait_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 4_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: screen_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/1004".to_owned(),
             size_bytes: Some(screen_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 48 * 3_600),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
         AndroidMediaEntry {
             path: corrupt_path.to_string_lossy().into_owned(),
             content_uri: "content://media/external/images/media/1005".to_owned(),
             size_bytes: Some(corrupt_bytes.len() as u64),
             modified_epoch_secs: Some(now_secs - 1_000),
-            needs_exact_hash: None,
+            date_taken_epoch_secs: None,
+                needs_exact_hash: None,
         },
     ];
 
@@ -1157,7 +1179,8 @@ fn req_and_006_step2_rust_owned_cache_diff_ingest_finalize_equivalence() {
         content_uri: "content://media/external/images/media/1006".to_owned(),
         size_bytes: Some(cam_bytes.len() as u64),
         modified_epoch_secs: Some(now_secs - 300),
-        needs_exact_hash: None,
+        date_taken_epoch_secs: None,
+                needs_exact_hash: None,
     });
     let diff3_raw = diff_cache_json(&cache_path_str, &serde_json::to_string(&expanded_entries).unwrap());
     let diff3: FfiResponse<DiffCacheData> = serde_json::from_str(&diff3_raw).unwrap();
@@ -1228,14 +1251,16 @@ fn step3_ingest_chunk_to_cache_batches_disk_flushes_until_flush_true() {
         content_uri: "content://media/external/images/media/2001".to_owned(),
         size_bytes: Some(meme_bytes.len() as u64),
         modified_epoch_secs: Some(now_secs - 200),
-        needs_exact_hash: Some(false),
+        date_taken_epoch_secs: None,
+                needs_exact_hash: Some(false),
     };
     let e2 = AndroidMediaEntry {
         path: p2.to_string_lossy().into_owned(),
         content_uri: "content://media/external/images/media/2002".to_owned(),
         size_bytes: Some(portrait_bytes.len() as u64),
         modified_epoch_secs: Some(now_secs - 100),
-        needs_exact_hash: Some(false),
+        date_taken_epoch_secs: None,
+                needs_exact_hash: Some(false),
     };
 
     // 1. Chunk 1 with flush_to_disk = false -> file MUST NOT exist on disk yet
@@ -1335,6 +1360,7 @@ fn step5_ffi_social_items_separated_from_memes_and_excludes_camera() {
                 content_uri: "content://media/external/images/media/5001".to_owned(),
                 size_bytes: Some(meme_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 500),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(true),
             },
             AndroidMediaEntry {
@@ -1342,6 +1368,7 @@ fn step5_ffi_social_items_separated_from_memes_and_excludes_camera() {
                 content_uri: "content://media/external/images/media/5002".to_owned(),
                 size_bytes: Some(meme_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 400),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(true),
             },
             AndroidMediaEntry {
@@ -1349,6 +1376,7 @@ fn step5_ffi_social_items_separated_from_memes_and_excludes_camera() {
                 content_uri: "content://media/external/images/media/5003".to_owned(),
                 size_bytes: Some(cam_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 300),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(true),
             },
             AndroidMediaEntry {
@@ -1356,6 +1384,7 @@ fn step5_ffi_social_items_separated_from_memes_and_excludes_camera() {
                 content_uri: "content://media/external/images/media/5004".to_owned(),
                 size_bytes: Some(cam_bytes.len() as u64),
                 modified_epoch_secs: Some(now_secs - 200),
+                date_taken_epoch_secs: None,
                 needs_exact_hash: Some(true),
             },
         ],
@@ -1401,4 +1430,85 @@ fn step5_ffi_social_items_separated_from_memes_and_excludes_camera() {
         .find(|s| s.content_uri.as_deref() == Some("content://media/external/images/media/5003"))
         .unwrap();
     assert_eq!(ig.app, chaff_core::SocialApp::Instagram);
+}
+
+/// Step 6: `ScanGalleryData` exposes full `burst_groups` with suggested winner + all siblings,
+/// plain-language winner reason, `span_secs <= 30`, and `MediaStore DATE_TAKEN` precedence (`REQ-DUP-003`).
+#[test]
+fn step6_ffi_emits_burst_groups_with_scores_and_reasons() {
+    let sandbox = FfiSandbox::new("step6_burst_ffi");
+    let now_secs = 1_800_800_000u64;
+
+    let sharp_bytes = encode_stored_png(320, 240, |x, y| {
+        let base_r = (30 + (x * 190) / 320) as u8;
+        let base_g = (30 + (y * 190) / 240) as u8;
+        let base_b = (200 - (x * 120) / 320) as u8;
+        let in_center = x > 80 && x < 240 && y > 60 && y < 180;
+        let detail: i16 = if in_center && ((x / 2) + (y / 2)).is_multiple_of(2) {
+            24
+        } else if in_center {
+            -24
+        } else {
+            0
+        };
+        [
+            (i16::from(base_r) + detail).clamp(16, 238) as u8,
+            (i16::from(base_g) + detail).clamp(16, 238) as u8,
+            (i16::from(base_b) + detail).clamp(16, 238) as u8,
+        ]
+    });
+    let soft_bytes = encode_stored_png(320, 240, |x, y| {
+        [
+            (30 + (x * 190) / 320) as u8,
+            (30 + (y * 190) / 240) as u8,
+            (200 - (x * 120) / 320) as u8,
+        ]
+    });
+
+    let p_soft = sandbox.write_with_mtime("DCIM/Camera/BURST_1.png", &soft_bytes, now_secs - 5000);
+    let p_sharp = sandbox.write_with_mtime("DCIM/Camera/BURST_2.png", &sharp_bytes, now_secs - 5);
+
+    // Wildly separated DATE_MODIFIED, but DATE_TAKEN places them 3s apart -> MUST burst!
+    let req = ScanRequest {
+        entries: vec![
+            AndroidMediaEntry {
+                path: p_soft.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/6001".to_owned(),
+                size_bytes: Some(soft_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 5000),
+                date_taken_epoch_secs: Some(now_secs - 100),
+                needs_exact_hash: Some(false),
+            },
+            AndroidMediaEntry {
+                path: p_sharp.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/6002".to_owned(),
+                size_bytes: Some(sharp_bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 5),
+                date_taken_epoch_secs: Some(now_secs - 97),
+                needs_exact_hash: Some(false),
+            },
+        ],
+        now_epoch_secs: Some(now_secs),
+        ..ScanRequest::default()
+    };
+
+    let raw = scan_gallery_json(&serde_json::to_string(&req).unwrap());
+    let resp: FfiResponse<ScanResponseDto> = serde_json::from_str(&raw).unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let data = resp.data.unwrap();
+
+    assert_eq!(data.burst_groups.len(), 1, "DATE_TAKEN must pair both frames into 1 burst");
+    let burst = &data.burst_groups[0];
+    assert_eq!(burst.span_secs, 3);
+    assert_eq!(burst.frames.len(), 2);
+    assert_eq!(
+        burst.suggested_winner_uri.as_deref(),
+        Some("content://media/external/images/media/6002")
+    );
+    assert!(
+        burst.reason.contains("Sharpest focus"),
+        "expected plain-language sharpness reason, got {:?}",
+        burst.reason
+    );
+    assert_eq!(burst.frames.iter().filter(|f| f.is_suggested_winner).count(), 1);
 }

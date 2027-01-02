@@ -732,4 +732,121 @@ class ChaffAppVerificationTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun step6_burst_groups_parse_winner_override_and_persist_roundtrip() {
+        val entry = GalleryInputEntry(
+            path = "/storage/emulated/0/DCIM/Camera/B1.jpg",
+            contentUri = "content://media/external/images/media/701",
+            sizeBytes = 2_400_000L,
+            modifiedEpochSecs = 1_799_005_000L,
+            dateTakenEpochSecs = 1_799_000_001L,
+        )
+        val entriesJson = JSONArray(ChaffContract.buildEntriesJson(listOf(entry)))
+        assertEquals(1_799_000_001L, entriesJson.getJSONObject(0).getLong("date_taken_epoch_secs"))
+
+        val sampleResponse = """
+            {
+              "ok": true,
+              "data": {
+                "run_id": "step6-bursts",
+                "trash_uris": [],
+                "diet_paths": [],
+                "actions": [],
+                "items": [],
+                "social_items": [],
+                "burst_groups": [
+                  {
+                    "group_id": "burst-701",
+                    "suggested_winner_media_id": "701",
+                    "suggested_winner_uri": "content://media/external/images/media/701",
+                    "reason": "Sharpest focus · Best exposure",
+                    "span_secs": 3,
+                    "frames": [
+                      {
+                        "media_id": "701",
+                        "path": "/storage/emulated/0/DCIM/Camera/B1.jpg",
+                        "content_uri": "content://media/external/images/media/701",
+                        "byte_size": 2400000,
+                        "timestamp_secs": 1799000001,
+                        "score_pct": 94,
+                        "center_sharpness": 185.5,
+                        "exposure_score": 0.92,
+                        "pixel_count": 12000000,
+                        "is_suggested_winner": true,
+                        "is_protected": true,
+                        "reason": "Sharpest focus · Best exposure"
+                      },
+                      {
+                        "media_id": "702",
+                        "path": "/storage/emulated/0/DCIM/Camera/B2.jpg",
+                        "content_uri": "content://media/external/images/media/702",
+                        "byte_size": 2100000,
+                        "timestamp_secs": 1799000004,
+                        "score_pct": 62,
+                        "center_sharpness": 72.1,
+                        "exposure_score": 0.71,
+                        "pixel_count": 12000000,
+                        "is_suggested_winner": false,
+                        "is_protected": false,
+                        "reason": "Softer focus"
+                      }
+                    ]
+                  }
+                ],
+                "report": {
+                  "scanned_files": 2,
+                  "protected_items": 1,
+                  "face_shielded_items": 0,
+                  "exact_duplicates": 0,
+                  "near_duplicates": 0,
+                  "burst_rejects": 1,
+                  "memes": 0,
+                  "pocket_dark": 0,
+                  "overexposed": 0,
+                  "blurry": 0,
+                  "expired_screenshots": 0,
+                  "ghost_diet_candidates": 0,
+                  "social_items": 0,
+                  "total_planned_actions": 0,
+                  "total_reclaimable_bytes": 0,
+                  "warnings_count": 0
+                },
+                "warnings": []
+              }
+            }
+        """.trimIndent()
+
+        val parsed = ChaffContract.parseScanResponseJson(sampleResponse).getOrThrow()
+        assertEquals(1, parsed.burstGroups.size)
+        val group = parsed.burstGroups.single()
+        assertEquals(1, parsed.bucketCount(SmartBucket.BURSTS))
+        assertEquals(2_100_000L, parsed.bucketBytes(SmartBucket.BURSTS))
+        assertEquals("content://media/external/images/media/701", group.effectiveWinnerUri(emptyMap()))
+        assertFalse(group.isUserOverridden(emptyMap()))
+
+        // Winner swap switches active winner AND keeps 0 pre-selected (removes newly crowned winner if selected)
+        val (overrides, selectedAfterSwap) = ChaffContract.swapBurstWinner(
+            currentOverrides = emptyMap(),
+            currentSelected = setOf("content://media/external/images/media/702"),
+            groupId = group.groupId,
+            newWinnerUri = "content://media/external/images/media/702",
+        )
+        assertEquals("content://media/external/images/media/702", group.effectiveWinnerUri(overrides))
+        assertTrue(group.isUserOverridden(overrides))
+        assertTrue(
+            "winner swap must remove new winner from selection and never pre-select old winner",
+            selectedAfterSwap.isEmpty(),
+        )
+
+        val tempDir = Files.createTempDirectory("chaff_step6_burst").toFile()
+        try {
+            val store = LastScanStore(File(tempDir, "chaff_last_scan.json"))
+            store.save(parsed)
+            val reloaded = store.load()
+            assertEquals(parsed.burstGroups, reloaded?.burstGroups)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

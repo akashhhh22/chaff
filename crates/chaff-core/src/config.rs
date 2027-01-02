@@ -13,9 +13,15 @@ pub struct ChaffConfig {
     pub near_dup_max_dhash_distance: u32,
     /// Maximum `pHash` Hamming distance for near-duplicates (`REQ-DUP-002`).
     pub near_dup_max_phash_distance: u32,
-    /// Maximum capture timestamp gap in seconds for camera bursts (`REQ-DUP-003`).
+    /// Maximum adjacent capture timestamp gap in seconds for camera bursts (`REQ-DUP-003`).
     pub burst_window_secs: u64,
-    /// Maximum perceptual hash distance within a burst sequence (`REQ-DUP-003`).
+    /// Maximum total burst span (`last_ts - first_ts`) in seconds (`REQ-DUP-003`).
+    pub burst_max_span_secs: u64,
+    /// Maximum `dHash` Hamming distance within a burst sequence (`REQ-DUP-003`).
+    pub burst_max_dhash_distance: u32,
+    /// Maximum `pHash` Hamming distance within a burst sequence (`REQ-DUP-003`).
+    pub burst_max_phash_distance: u32,
+    /// Alias/fallback maximum perceptual hash distance within a burst sequence (`REQ-DUP-003`).
     pub burst_max_hash_distance: u32,
     /// Maximum mean grayscale luma (`0..=255`) for pocket-dark detection (`REQ-BLUR-001`).
     pub pocket_dark_max_mean_luma: f32,
@@ -119,8 +125,11 @@ impl Default for ChaffConfig {
             preview_max_edge: 256,
             near_dup_max_dhash_distance: 8,
             near_dup_max_phash_distance: 10,
-            burst_window_secs: 3,
-            burst_max_hash_distance: 14,
+            burst_window_secs: 8,
+            burst_max_span_secs: 30,
+            burst_max_dhash_distance: 10,
+            burst_max_phash_distance: 10,
+            burst_max_hash_distance: 10,
             pocket_dark_max_mean_luma: 15.0,
             pocket_dark_max_std_dev: 12.0,
             pocket_dark_max_p99_luma: 38,

@@ -104,6 +104,8 @@ pub struct AndroidMediaEntry {
     #[serde(default)]
     pub modified_epoch_secs: Option<u64>,
     #[serde(default)]
+    pub date_taken_epoch_secs: Option<u64>,
+    #[serde(default)]
     pub needs_exact_hash: Option<bool>,
 }
 
@@ -201,8 +203,38 @@ pub struct SocialItemDto {
     pub signals: Vec<String>,
 }
 
+/// Per-frame DTO inside [`BurstGroupDto`] (`REQ-DUP-003`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BurstFrameDto {
+    #[serde(with = "u64_decimal_str")]
+    pub media_id: u64,
+    pub path: String,
+    pub content_uri: Option<String>,
+    pub byte_size: u64,
+    pub timestamp_secs: u64,
+    pub score_pct: u8,
+    pub center_sharpness: f64,
+    pub exposure_score: f64,
+    pub pixel_count: u64,
+    pub is_suggested_winner: bool,
+    pub is_protected: bool,
+    pub reason: String,
+}
+
+/// Full burst group DTO exposing suggested winner + all siblings (`REQ-DUP-003`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BurstGroupDto {
+    pub group_id: String,
+    #[serde(with = "u64_decimal_str")]
+    pub suggested_winner_media_id: u64,
+    pub suggested_winner_uri: Option<String>,
+    pub reason: String,
+    pub span_secs: u64,
+    pub frames: Vec<BurstFrameDto>,
+}
+
 /// Output payload inside `FfiResponse<ScanGalleryData>` (`REQ-AND-002`, `REQ-AND-004`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanGalleryData {
     pub run_id: String,
     /// `content://` URIs ready for `MediaStore.createTrashRequest()` (`REQ-AND-002`).
@@ -213,6 +245,8 @@ pub struct ScanGalleryData {
     pub items: Vec<ScannedItemSummary>,
     #[serde(default)]
     pub social_items: Vec<SocialItemDto>,
+    #[serde(default)]
+    pub burst_groups: Vec<BurstGroupDto>,
     pub report: ScanReport,
     pub warnings: Vec<ScanWarning>,
 }
@@ -254,6 +288,8 @@ pub struct MediaItemDto {
     pub path: PathBuf,
     pub byte_size: u64,
     pub modified_at_unix_secs: u64,
+    #[serde(default)]
+    pub date_taken_at_unix_secs: Option<u64>,
     pub dimensions: (u32, u32),
     pub origin: FolderOrigin,
     pub exif: Option<CameraExif>,
@@ -297,6 +333,7 @@ impl From<IngestedRecord> for IngestedRecordDto {
                 path: rec.item.path,
                 byte_size: rec.item.byte_size,
                 modified_at_unix_secs: rec.item.modified_at_unix_secs,
+                date_taken_at_unix_secs: rec.item.date_taken_at_unix_secs,
                 dimensions: rec.item.dimensions,
                 origin: rec.item.origin,
                 exif: rec.item.exif,
@@ -337,6 +374,7 @@ impl From<IngestedRecordDto> for IngestedRecord {
             dto.item.blake3_hash,
             PerceptualHash::new(dto.item.perceptual_hash.dhash, dto.item.perceptual_hash.phash),
         );
+        item.date_taken_at_unix_secs = dto.item.date_taken_at_unix_secs;
         for lock in dto.item.protection_locks {
             item.add_protection_lock(lock);
         }
@@ -780,6 +818,48 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
         });
     }
 
+    let burst_groups: Vec<BurstGroupDto> = scan_res
+        .burst_groups
+        .iter()
+        .map(|burst| {
+            let winner_uri = scan_res.content_uris.get(&burst.winner_id).cloned();
+            let frames = burst
+                .frames
+                .iter()
+                .map(|f| {
+                    let item = items_by_id.get(&f.media_id);
+                    let path = item
+                        .map(|i| i.path.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let byte_size = item.map_or(0, |i| i.byte_size);
+                    let is_protected = item.is_some_and(|i| i.is_protected());
+                    BurstFrameDto {
+                        media_id: f.media_id.get(),
+                        path,
+                        content_uri: scan_res.content_uris.get(&f.media_id).cloned(),
+                        byte_size,
+                        timestamp_secs: f.timestamp_secs,
+                        score_pct: f.score_pct,
+                        center_sharpness: f.center_sharpness,
+                        exposure_score: f.exposure_score,
+                        pixel_count: f.pixel_count,
+                        is_suggested_winner: f.is_suggested_winner,
+                        is_protected,
+                        reason: f.reason.clone(),
+                    }
+                })
+                .collect();
+            BurstGroupDto {
+                group_id: format!("burst-{}", burst.winner_id.get()),
+                suggested_winner_media_id: burst.winner_id.get(),
+                suggested_winner_uri: winner_uri,
+                reason: burst.winner_reason.clone(),
+                span_secs: burst.span_secs,
+                frames,
+            }
+        })
+        .collect();
+
     ScanGalleryData {
         run_id: scan_res.plan.run_id().to_owned(),
         trash_uris,
@@ -787,6 +867,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
         actions,
         items,
         social_items,
+        burst_groups,
         report: scan_res.report,
         warnings: scan_res.warnings,
     }
@@ -819,6 +900,7 @@ pub fn scan_gallery_json(request_json: &str) -> String {
                 content_uri: Some(entry.content_uri.clone()),
                 size_bytes: entry.size_bytes,
                 modified_epoch_secs: entry.modified_epoch_secs,
+                date_taken_epoch_secs: entry.date_taken_epoch_secs,
                 precomputed_face_score,
                 needs_exact_hash: entry.needs_exact_hash.unwrap_or(true),
             });
@@ -835,6 +917,7 @@ pub fn scan_gallery_json(request_json: &str) -> String {
                     content_uri: None,
                     size_bytes: None,
                     modified_epoch_secs: None,
+                    date_taken_epoch_secs: None,
                     precomputed_face_score,
                     needs_exact_hash: true,
                 });
@@ -994,6 +1077,7 @@ pub fn ingest_chunk_json(request_json: &str) -> String {
                 content_uri: Some(entry.content_uri.clone()),
                 size_bytes: entry.size_bytes,
                 modified_epoch_secs: entry.modified_epoch_secs,
+                date_taken_epoch_secs: entry.date_taken_epoch_secs,
                 precomputed_face_score,
                 needs_exact_hash: entry.needs_exact_hash.unwrap_or(true),
             });
@@ -1127,6 +1211,7 @@ pub fn ingest_chunk_to_cache_json(cache_path: &str, chunk_json: &str) -> String 
                 content_uri: Some(entry.content_uri.clone()),
                 size_bytes: entry.size_bytes,
                 modified_epoch_secs: entry.modified_epoch_secs,
+                date_taken_epoch_secs: entry.date_taken_epoch_secs,
                 precomputed_face_score,
                 needs_exact_hash: entry.needs_exact_hash.unwrap_or(true),
             });
