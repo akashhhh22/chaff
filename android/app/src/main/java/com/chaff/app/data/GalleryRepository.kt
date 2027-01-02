@@ -11,6 +11,7 @@ import android.provider.MediaStore
 import android.util.Log
 import android.util.LruCache
 import android.util.Size
+import com.chaff.app.hasRevokedMedia
 import com.chaff.app.model.ActionCandidate
 import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
@@ -80,15 +81,19 @@ class GalleryRepository(
 
     /**
      * Fast delta-only check for foreground `ON_RESUME` and debounced `ContentObserver` triggers.
-     * Short-circuits immediately after `nativeDiffCache` when no new/changed photos exist, so
-     * repeat resumes incur zero decodes and zero plan finalization.
+     * Rebuild the visible plan after removals even when no new records need decoding.
+     * With auto-fetch off, only reconcile access to previously scanned photos.
      */
     suspend fun checkForNewPhotosAndUpdate(
         options: ScanOptions,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        fetchNew: Boolean,
+        current: () -> DashboardSummary?,
         onSummary: (DashboardSummary) -> Unit,
     ): DeltaScanResult? = withContext(Dispatchers.IO) {
         withScanSession(cacheFilePath) {
+            val previous = current() ?: lastScanStore.load()
+            if (!fetchNew && previous == null) return@withScanSession null
             val tQueryStart = SystemClock.elapsedRealtime()
             val queryResult = queryMediaStoreEntries()
             val entries = queryResult.entries
@@ -96,13 +101,15 @@ class GalleryRepository(
             val mediaStoreQueryMs = (SystemClock.elapsedRealtime() - tQueryStart).coerceAtLeast(0L)
             currentCoroutineContext().ensureActive()
 
+            val revoked = previous?.hasRevokedMedia(entries.mapTo(HashSet()) { it.contentUri }) == true
+            if (!fetchNew && !revoked) return@withScanSession null
             val entriesJson = ChaffContract.buildEntriesJson(entries)
             val tDiffStart = SystemClock.elapsedRealtime()
             val diffRespJson = ChaffNative.nativeDiffCache(cacheFilePath, entriesJson)
             val diffWallMs = (SystemClock.elapsedRealtime() - tDiffStart).coerceAtLeast(0L)
             val diffResult = ChaffContract.parseDiffCacheResponseJson(diffRespJson).getOrThrow()
 
-            if (diffResult.missing.isEmpty()) {
+            if (!revoked && diffResult.missing.isEmpty()) {
                 return@withScanSession DeltaScanResult(
                     newPhotosCount = 0,
                     totalPhotosCount = entries.size,
@@ -118,7 +125,7 @@ class GalleryRepository(
                 entriesJson = entriesJson,
                 skippedUnsupportedCount = skippedUnsupportedCount,
                 cachedPhotos = diffResult.cacheHits,
-                missingItems = diffResult.missing.mapNotNull { item ->
+                missingItems = if (!fetchNew) emptyList() else diffResult.missing.mapNotNull { item ->
                     entries.getOrNull(item.index)?.let { entry ->
                         PendingIngestItem(entry = entry, needsExactHash = item.needsExactHash)
                     }
@@ -130,7 +137,7 @@ class GalleryRepository(
                 onSummary = onSummary,
             )
             DeltaScanResult(
-                newPhotosCount = diffResult.missing.size,
+                newPhotosCount = if (fetchNew) diffResult.missing.size else 0,
                 totalPhotosCount = summary.scannedFiles,
                 summary = summary,
             )
@@ -494,7 +501,7 @@ class GalleryRepository(
                     ),
                 )
             }
-        }
+        } ?: error("Unable to query accessible photos")
         val skippedUnsupportedCount = (totalImages - entries.size).coerceAtLeast(0)
         return MediaStoreQueryResult(
             entries = entries,

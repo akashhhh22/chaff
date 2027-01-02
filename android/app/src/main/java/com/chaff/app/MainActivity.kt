@@ -111,6 +111,7 @@ import com.chaff.app.worker.AutoFetchScheduler
 import com.chaff.app.worker.AutoFetchStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -129,26 +130,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun requiredMediaPermission(): String =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_IMAGES
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
-    }
+private enum class GalleryAccess { NONE, SELECTED, FULL }
 
-private fun hasGalleryPermission(context: Context): Boolean {
-    if (ContextCompat.checkSelfPermission(context, requiredMediaPermission()) ==
-        PackageManager.PERMISSION_GRANTED
-    ) {
-        return true
+private fun galleryAccess(context: Context): GalleryAccess {
+    val permissions = mediaPermissions(Build.VERSION.SDK_INT)
+    fun granted(permission: String) =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    return when {
+        granted(permissions.first()) -> GalleryAccess.FULL
+        permissions.size > 1 && granted(permissions.last()) -> GalleryAccess.SELECTED
+        else -> GalleryAccess.NONE
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-    return false
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -162,7 +154,10 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     val isScanning = serviceState.isScanning
     val scanProgress = serviceState.progress
 
-    var permissionGranted by remember { mutableStateOf(hasGalleryPermission(context)) }
+    var access by remember { mutableStateOf(galleryAccess(context)) }
+    val permissionGranted = access != GalleryAccess.NONE
+    var accessVerified by remember { mutableStateOf(false) }
+    var accessCheck by remember { mutableStateOf<Job?>(null) }
     var engineVersion by remember { mutableStateOf("0.1.0") }
     var options by remember { mutableStateOf(AutoFetchScheduler.loadScanOptions(context)) }
     var autoFetchEnabled by remember { mutableStateOf(AutoFetchScheduler.isEnabled(context)) }
@@ -185,9 +180,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     var activeBucket by remember { mutableStateOf<SmartBucket?>(null) }
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
     var burstWinnerOverrides by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var pendingTrashUris by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
-    var pendingDietGeneration by remember { mutableStateOf(-1L) }
-    var pendingDietCandidates by remember { mutableStateOf<List<ActionCandidate>>(emptyList()) }
+    var pendingApproval by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
 
     LaunchedEffect(Unit) {
         AutoFetchScheduler.syncStatus(context)
@@ -231,14 +224,21 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         }
     }
 
-    fun runForegroundDeltaCheck() {
-        if (!autoFetchEnabled || !hasGalleryPermission(context)) return
-        if (ScanForegroundService.uiState.value.isScanning) return
-        scope.launch {
+    fun runForegroundDeltaCheck(resuming: Boolean = false) {
+        if (access == GalleryAccess.NONE || isApplyingAction) return
+        if (!resuming && (!autoFetchEnabled || isScanning)) return
+        if (resuming) accessVerified = false
+        accessCheck?.cancel()
+        accessCheck = scope.launch {
             try {
-                val delta = repository.checkForNewPhotosAndUpdate(latestOptions) {
-                    ScanForegroundService.publishSummary(it)
-                } ?: return@launch
+                val delta = repository.checkForNewPhotosAndUpdate(
+                    latestOptions,
+                    fetchNew = autoFetchEnabled,
+                    current = { ScanForegroundService.uiState.value.latestSummary },
+                    onSummary = { ScanForegroundService.publishSummary(it) },
+                )
+                accessVerified = true
+                if (delta == null) return@launch
                 val updated = delta.summary
                 if (delta.newPhotosCount > 0 && updated != null) {
                     AutoFetchScheduler.recordRun(
@@ -253,21 +253,30 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (_: Throwable) {
-                // Keep foreground UI responsive; WorkManager or manual Scan can retry.
+            } catch (_: Exception) {
+                if (!accessVerified) {
+                    activeBucket = null
+                    selectedUris = emptySet()
+                    snackbarHostState.showSnackbar("Unable to verify photo access. Rescan to retry.")
+                }
             }
         }
     }
 
-    DisposableEffect(lifecycleOwner, autoFetchEnabled, permissionGranted) {
+    DisposableEffect(lifecycleOwner, autoFetchEnabled, permissionGranted, isApplyingAction) {
         var debounceJob: Job? = null
         val lifecycleObserver = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                val grantedNow = hasGalleryPermission(context)
-                permissionGranted = grantedNow
-                if (autoFetchEnabled && grantedNow) {
-                    AutoFetchScheduler.scheduleNext(context)
-                    runForegroundDeltaCheck()
+                access = galleryAccess(context)
+                if (access == GalleryAccess.NONE) {
+                    accessCheck?.cancel()
+                    accessVerified = false
+                    activeBucket = null
+                    selectedUris = emptySet()
+                    burstWinnerOverrides = emptyMap()
+                } else if (!isApplyingAction) {
+                    if (autoFetchEnabled) AutoFetchScheduler.scheduleNext(context)
+                    runForegroundDeltaCheck(resuming = true)
                 }
             }
         }
@@ -332,10 +341,10 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        permissionGranted = granted || hasGalleryPermission(context)
-        if (permissionGranted) {
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        access = galleryAccess(context)
+        if (access != GalleryAccess.NONE) {
             if (autoFetchEnabled) AutoFetchScheduler.scheduleNext(context)
             triggerGalleryScan()
         } else {
@@ -347,111 +356,97 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         }
     }
 
-    val trashIntentLauncher = rememberLauncherForActivityResult(
+    val mediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult(),
     ) { result ->
-        val moved = pendingTrashUris
-        pendingTrashUris = emptyList()
-        isApplyingAction = false
-        if (result.resultCode == Activity.RESULT_OK && moved.isNotEmpty()) {
-            val movedUris = moved.map { it.first }.toSet()
-            val reclaimed = moved.sumOf { it.second }
-            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                repository.updateAfterAction(
-                    current = { ScanForegroundService.uiState.value.latestSummary ?: summary },
-                    publish = { updatedSummary -> ScanForegroundService.publishSummary(updatedSummary) },
-                    transform = { prev ->
-                        val removedPlanBytes = prev.byBucket.values
-                            .flatten()
-                            .filter { it.contentUri in movedUris }
-                            .sumOf { it.reclaimableBytes }
-                        val updatedMap = prev.byBucket.mapValues { (_, list) ->
-                            list.filterNot { it.contentUri in movedUris }
+        pendingApproval?.complete(result.resultCode == Activity.RESULT_OK)
+    }
+
+    fun requestMediaAction(
+        selected: List<Pair<String, Long>>,
+        diet: List<ActionCandidate> = emptyList(),
+    ) {
+        if (isApplyingAction || selected.isEmpty() || !accessVerified) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            scope.launch { snackbarHostState.showSnackbar("Android 11 or later is required for Trash and Write.") }
+            return
+        }
+        val writing = diet.isNotEmpty()
+        val byUri = diet.associateBy { it.contentUri }
+        val sizes = selected.toMap()
+        var expectedVersion = lastAppliedCompletion
+        fun verifyReview() {
+            check(expectedVersion == ScanForegroundService.uiState.value.completedVersion &&
+                galleryAccess(context) != GalleryAccess.NONE
+            ) { "Photo access or scan results changed. Review your selection again." }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var count = 0
+            var saved = 0L
+            try {
+                val completed = applyMediaBatches(
+                    selected.map { it.first },
+                    setBusy = { isApplyingAction = it },
+                    request = { batch ->
+                        verifyReview()
+                        val uris = batch.map(Uri::parse)
+                        val intent = if (writing) {
+                            MediaStore.createWriteRequest(context.contentResolver, uris)
+                        } else {
+                            MediaStore.createTrashRequest(context.contentResolver, uris, true)
                         }
-                        val updatedSocial = prev.socialItems.filterNot { it.contentUri in movedUris }
-                        val updatedBursts = prev.burstGroups.mapNotNull { group ->
-                            val remaining = group.frames.filterNot { it.contentUri in movedUris }
-                            if (remaining.size < 2) {
-                                null
-                            } else {
-                                group.copy(frames = remaining)
+                        val response = CompletableDeferred<Boolean>()
+                        pendingApproval = response
+                        try {
+                            mediaLauncher.launch(IntentSenderRequest.Builder(intent.intentSender).build())
+                            response.await()
+                        } finally {
+                            pendingApproval = null
+                        }
+                    },
+                    applyApproved = { batch ->
+                        val approved = batch.toSet()
+                        if (writing) {
+                            verifyReview()
+                            val current = ScanForegroundService.uiState.value.latestSummary ?: summary
+                            val eligible = current?.byBucket?.get(SmartBucket.GHOST_DIET).orEmpty().toSet()
+                            val targets = batch.map { byUri.getValue(it) }
+                            check(targets.all { it.canShrink && it in eligible }) {
+                                "Ghost Diet selection changed. Review your photos again."
                             }
+                            val outcome = repository.shrinkSelectedCandidates(targets).getOrThrow()
+                            count += outcome.shrunkCount
+                            saved += outcome.totalSavedBytes
+                        } else {
+                            count += batch.size
+                            saved += batch.sumOf { sizes.getValue(it) }
                         }
-                        val updatedDups = prev.duplicateGroups.mapNotNull { group ->
-                            val remainingCopies = group.copies.filterNot { it.contentUri in movedUris }
-                            if (group.winner.contentUri in movedUris || remainingCopies.isEmpty()) {
-                                null
-                            } else {
-                                group.copy(copies = remainingCopies)
-                            }
-                        }
-                        prev.copy(
-                            totalReclaimableBytes = (prev.totalReclaimableBytes - removedPlanBytes).coerceAtLeast(0L),
-                            byBucket = updatedMap,
-                            socialItems = updatedSocial,
-                            burstGroups = updatedBursts,
-                            duplicateGroups = updatedDups,
+                        repository.updateAfterAction(
+                            current = { ScanForegroundService.uiState.value.latestSummary ?: summary },
+                            publish = { updatedSummary ->
+                                // Only our own publication may advance this approval sequence.
+                                val unchanged = expectedVersion == ScanForegroundService.uiState.value.completedVersion
+                                ScanForegroundService.publishSummary(updatedSummary)
+                                if (unchanged) expectedVersion++
+                            },
+                            transform = { prev ->
+                                if (writing) prev.afterDiet(approved) else prev.afterTrash(approved)
+                            },
                         )
                     },
                 )
-            }
-            activeBucket = null
-            selectedUris = emptySet()
-            scope.launch {
-                snackbarHostState.showSnackbar(
-                    "Moved ${moved.size} items (${ChaffContract.formatBytes(reclaimed)}) to Android 30-day Trash.",
-                )
-            }
-        }
-    }
-
-    val dietWriteIntentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult(),
-    ) { result ->
-        val currentDiet = summary?.byBucket?.get(SmartBucket.GHOST_DIET).orEmpty().toSet()
-        val targets = pendingDietCandidates.filter {
-            pendingDietGeneration == ScanForegroundService.uiState.value.completedVersion &&
-                it.canShrink && it in currentDiet
-        }
-        pendingDietCandidates = emptyList()
-        if (result.resultCode == Activity.RESULT_OK && targets.isNotEmpty()) {
-            scope.launch {
-                val shrinkRes = repository.shrinkSelectedCandidates(targets)
-                isApplyingAction = false
-                activeBucket = null
-                selectedUris = emptySet()
-                shrinkRes.onSuccess { outcome ->
-                    val targetUris = targets.map { it.contentUri }.toSet()
-                    repository.updateAfterAction(
-                        current = { ScanForegroundService.uiState.value.latestSummary ?: summary },
-                        publish = { updatedSummary -> ScanForegroundService.publishSummary(updatedSummary) },
-                        transform = { prev ->
-                            val removed = prev.byBucket[SmartBucket.GHOST_DIET].orEmpty()
-                                .filter { it.contentUri in targetUris }
-                                .sumOf { it.reclaimableBytes }
-                            prev.copy(
-                                totalReclaimableBytes = (prev.totalReclaimableBytes - removed).coerceAtLeast(0L),
-                                byBucket = prev.byBucket.mapValues { (bucket, list) ->
-                                    if (bucket.isGhostDiet) list.filterNot { it.contentUri in targetUris }
-                                    else list
-                                },
-                            )
-                        },
-                    )
-                    snackbarHostState.showSnackbar(
-                        "Ghost Diet compacted ${outcome.shrunkCount} photos, saving ${
-                            ChaffContract.formatBytes(outcome.totalSavedBytes)
-                        }.",
-                    )
-                    triggerGalleryScan()
-                }.onFailure { err ->
-                    snackbarHostState.showSnackbar(
-                        err.message ?: "Ghost Diet could not compact selected items.",
-                    )
+                if (completed || count > 0) {
+                    val action = if (writing) "Ghost Diet compacted $count photos" else "Moved $count photos to Trash"
+                    val suffix = if (completed) "" else " Remaining batches cancelled."
+                    snackbarHostState.showSnackbar("$action (${ChaffContract.formatBytes(saved)}).$suffix")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                snackbarHostState.showSnackbar(err.message ?: "Unable to apply the photo request.")
+            } finally {
+                if (writing && count > 0 && galleryAccess(context) != GalleryAccess.NONE) triggerGalleryScan()
             }
-        } else {
-            isApplyingAction = false
         }
     }
 
@@ -466,18 +461,21 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                     .fillMaxSize()
                     .padding(innerPadding),
                 onGrantClick = {
-                    permissionLauncher.launch(requiredMediaPermission())
+                    permissionLauncher.launch(mediaPermissions(Build.VERSION.SDK_INT))
                 },
             )
         } else {
             DashboardScreen(
+                onUpdateSelection = if (access == GalleryAccess.SELECTED) {
+                    { permissionLauncher.launch(mediaPermissions(Build.VERSION.SDK_INT)) }
+                } else null,
                 engineVersion = engineVersion,
                 options = options,
                 autoFetchEnabled = autoFetchEnabled,
                 autoFetchThresholdMb = autoFetchThresholdMb,
                 autoFetchStatus = autoFetchStatus,
                 isAutoFetchTestRunning = isTestRunning,
-                summary = summary,
+                summary = summary.takeIf { accessVerified },
                 isScanning = isScanning,
                 scanProgress = scanProgress,
                 errorMessage = errorMessage,
@@ -530,7 +528,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     fun currentReview(): DashboardSummary? =
         summary?.takeIf { lastAppliedCompletion == ScanForegroundService.uiState.value.completedVersion }
 
-    val currentBucket = activeBucket
+    val currentBucket = activeBucket.takeIf { permissionGranted && accessVerified }
     if (currentBucket == SmartBucket.DUPLICATES && summary?.duplicateGroups?.isNotEmpty() == true) {
         val dupGroups = summary?.duplicateGroups.orEmpty()
         DuplicatesReviewSheet(
@@ -549,22 +547,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
             onConfirmTrash = {
                 val chosen = currentReview()?.duplicateTrashTargets(selectedUris).orEmpty()
                 if (chosen.isEmpty()) return@DuplicatesReviewSheet
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    scope.launch {
-                        snackbarHostState.showSnackbar(
-                            "Android 11+ (API 30) is required for MediaStore batch Trash requests.",
-                        )
-                    }
-                    return@DuplicatesReviewSheet
-                }
-                val uris = chosen.map { Uri.parse(it.contentUri) }
-                isApplyingAction = true
-                pendingTrashUris = chosen.map { it.contentUri to it.byteSize }
-                val pendingIntent =
-                    MediaStore.createTrashRequest(context.contentResolver, uris, true)
-                trashIntentLauncher.launch(
-                    IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
-                )
+                requestMediaAction(chosen.map { it.contentUri to it.byteSize })
             },
         )
     } else if (currentBucket == SmartBucket.BURSTS && summary?.burstGroups?.isNotEmpty() == true) {
@@ -602,22 +585,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                     ScanForegroundService.uiState.value.completedVersion,
                 ).orEmpty()
                 if (chosen.isEmpty()) return@BurstsReviewSheet
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    scope.launch {
-                        snackbarHostState.showSnackbar(
-                            "Android 11+ (API 30) is required for MediaStore batch Trash requests.",
-                        )
-                    }
-                    return@BurstsReviewSheet
-                }
-                val uris = chosen.map { Uri.parse(it.contentUri) }
-                isApplyingAction = true
-                pendingTrashUris = chosen.map { it.contentUri to it.byteSize }
-                val pendingIntent =
-                    MediaStore.createTrashRequest(context.contentResolver, uris, true)
-                trashIntentLauncher.launch(
-                    IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
-                )
+                requestMediaAction(chosen.map { it.contentUri to it.byteSize })
             },
         )
     } else if (currentBucket == SmartBucket.SOCIAL) {
@@ -643,22 +611,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
             },
             onConfirmTrash = { chosen ->
                 if (currentReview() == null || chosen.isEmpty()) return@SocialReviewSheet
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    scope.launch {
-                        snackbarHostState.showSnackbar(
-                            "Android 11+ (API 30) is required for MediaStore batch Trash requests.",
-                        )
-                    }
-                    return@SocialReviewSheet
-                }
-                val uris = chosen.map { Uri.parse(it.contentUri) }
-                isApplyingAction = true
-                pendingTrashUris = chosen.map { it.contentUri to it.byteSize }
-                val pendingIntent =
-                    MediaStore.createTrashRequest(context.contentResolver, uris, true)
-                trashIntentLauncher.launch(
-                    IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
-                )
+                requestMediaAction(chosen.map { it.contentUri to it.byteSize })
             },
         )
     } else if (currentBucket != null) {
@@ -690,32 +643,10 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                         (!currentBucket.isGhostDiet || it.canShrink)
                 }
                 if (chosen.isEmpty()) return@BucketReviewSheet
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    scope.launch {
-                        snackbarHostState.showSnackbar(
-                            "Android 11+ (API 30) is required for MediaStore batch Trash/Write requests.",
-                        )
-                    }
-                    return@BucketReviewSheet
-                }
-
-                val uris = chosen.map { Uri.parse(it.contentUri) }
-                isApplyingAction = true
-                if (currentBucket.isGhostDiet) {
-                    pendingDietGeneration = lastAppliedCompletion
-                    pendingDietCandidates = chosen
-                    val pendingIntent = MediaStore.createWriteRequest(context.contentResolver, uris)
-                    dietWriteIntentLauncher.launch(
-                        IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
-                    )
-                } else {
-                    pendingTrashUris = chosen.map { it.contentUri to it.reclaimableBytes }
-                    val pendingIntent =
-                        MediaStore.createTrashRequest(context.contentResolver, uris, true)
-                    trashIntentLauncher.launch(
-                        IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
-                    )
-                }
+                requestMediaAction(
+                    chosen.map { it.contentUri to it.reclaimableBytes },
+                    diet = if (currentBucket.isGhostDiet) chosen else emptyList(),
+                )
             },
         )
     }
@@ -835,6 +766,7 @@ private fun DisclosureRow(title: String, detail: String) {
 
 @Composable
 private fun DashboardScreen(
+    onUpdateSelection: (() -> Unit)?,
     engineVersion: String,
     options: ScanOptions,
     autoFetchEnabled: Boolean,
@@ -903,6 +835,16 @@ private fun DashboardScreen(
                         )
                     }
                 }
+            }
+        }
+
+        if (onUpdateSelection != null) {
+            item {
+                OutlinedButton(
+                    onClick = onUpdateSelection,
+                    enabled = !isScanning,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Update Selected Photos") }
             }
         }
 

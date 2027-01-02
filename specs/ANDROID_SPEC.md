@@ -29,16 +29,18 @@ flowchart LR
 
 ### `REQ-AND-002` — Play Store Scoped Storage & `MediaStore.createTrashRequest()`
 1. **Permissions**:
-   - Android 13+ (API 33+): requests `android.permission.READ_MEDIA_IMAGES` (and supports Android 14+ `READ_MEDIA_VISUAL_USER_SELECTED` partial gallery grants).
+   - API 33 requests `READ_MEDIA_IMAGES`. API 34+ requests both `READ_MEDIA_IMAGES` and `READ_MEDIA_VISUAL_USER_SELECTED` together. Offer **Update Selected Photos** only with partial access.
+   - On resume, hide stale review data until access is verified. Reconcile removed URIs even when Auto-Fetch is disabled or the cache has no new entries. Denied access closes review and clears selection.
    - Android 11–12L (API 30–32): requests `android.permission.READ_EXTERNAL_STORAGE` with `android:maxSdkVersion="32"`.
    - **Hard prohibition**: The app MUST NEVER declare or request `android.permission.MANAGE_EXTERNAL_STORAGE` ("All files access"), complying strictly with Google Play's Photo and Video Permissions policy.
 2. **Prominent In-App Disclosure**: Before triggering the runtime storage permission prompt, the app presents a clear single-screen disclosure stating that Chaff scans photos locally on-device solely to identify duplicates, memes, blurry/dark misfires, and expired screenshots.
 3. **1-Tap OS Recycle Bin Deletion**:
    - Instead of raw POSIX `unlink()` on shared storage, Chaff collects planned `content://media/external/images/media/<id>` URIs from `chaff-ffi` (`trash_uris`) and invokes `MediaStore.createTrashRequest(contentResolver, uris, true)`.
-   - The user confirms once via the official Android system dialog, moving items safely into Android's 30-day OS Recycle Bin.
+   - Validate external MediaStore image item URIs and deduplicate them before requesting Trash or Write. Prompt sequentially for at most 1,500 items per dialog. Apply only approved batches. On denial or failure stop the sequence, retain approved changes and clear the busy state.
 
 ### `REQ-AND-003` — Ultra-Lean Pure-Rust JNI Bridge (`crates/chaff-ffi`)
 1. `crates/chaff-ffi` builds as `crate-type = ["cdylib", "rlib"]` (`libchaff_ffi.so` for Android `aarch64-linux-android`, `rlib` for deterministic Rust integration testing on `x86_64-pc-windows-gnu`).
+   - Use `compileSdk = 36` and `targetSdk = 36`. Before packaging, `verifyChaffNative` must reject a missing or empty ARM64 library and identify `scripts/build-android-rust.ps1` as the rebuild command. Keep `ChaffNative` and its native methods through R8. Verify the packaged release permissions with `aapt2 dump permissions`.
 2. **Strict Dependency Budget**: `crates/chaff-ffi` depends **ONLY** on:
    - `chaff-core` (workspace core engine)
    - `jni = "0.21"` (default features only; no JVM `invocation` / `libloading`)
@@ -131,7 +133,7 @@ flowchart LR
    - `setRequiresBatteryNotLow(true)` (background scheduled runs only; manual `"Test Now"` runs execute immediately with `Constraints.NONE` so they work even with Battery Saver ON).
    - Append the next trigger only after successful scheduled work. Preserve WorkManager backoff on retry and propagate cancellation. On permission restoration, rearm enabled auto-fetch with `KEEP` to preserve existing work.
 3. Execution calls `nativeDiffCache` via `GalleryRepository.scanDeviceGalleryIncrementally`, ingests ONLY newly added/modified photos, updates `chaff_last_scan.json`, immediately publishes the updated `DashboardSummary` via `ScanForegroundService.publishSummary(summary)`, and emits the new `AutoFetchStatus` (including exact `lastNewPhotosCount` and `lastTotalPhotosCount`, e.g., `"Last auto-fetch: just now · +1 new photo (total 9,111)"`) via `AutoFetchScheduler.statusFlow`.
-4. **Live Foreground Detection on Samsung One UI**: While Auto-Fetch is ON and Chaff is alive, `MainActivity` registers a debounced (~1.5s) `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` `ContentObserver` AND executes a fast delta-only check (`nativeDiffCache` → ingest & finalize ONLY if `newCount > 0`) on `Lifecycle.Event.ON_RESUME`, so taking a screenshot or receiving a photo updates the UI immediately regardless of Battery Saver state.
+4. **Live Foreground Detection on Samsung One UI**: While Auto-Fetch is ON and Chaff is alive, `MainActivity` registers a debounced (~1.5s) `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` `ContentObserver` AND executes a fast delta-only check (`nativeDiffCache` → ingest new items and finalize on additions, changes or removals) on `Lifecycle.Event.ON_RESUME`, so taking a screenshot or receiving a photo updates the UI immediately regardless of Battery Saver state.
 5. **Never deletes anything automatically**; posts a quiet summary notification ONLY when newly detected clutter exceeds the user-configured threshold (default `50 MB`) and `POST_NOTIFICATIONS` is granted.
    - `nativeFinalizeFromCache(cachePath, activeEntriesJson, optionsJson)` reads cached records directly inside Rust, refreshes `content_uri` bindings 1-to-1, runs the 6-stage planner, and returns ONLY the lean `ScanResponseDto`.
    - Legacy cache files lacking `"schema_version": 3` (or corrupt JSON) are safely ignored and rebuilt cleanly.

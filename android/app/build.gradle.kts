@@ -6,13 +6,13 @@ plugins {
 
 android {
     namespace = "com.chaff.app"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.chaff.app"
         minSdk = 29
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
 
@@ -59,6 +59,21 @@ android {
         }
     }
 }
+
+val verifyChaffNative by tasks.registering {
+    group = "verification"
+    description = "Check the ARM64 Rust library before Android packaging."
+    val library = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libchaff_ffi.so").asFile
+    doLast {
+        if (!library.isFile || library.length() == 0L) {
+            throw GradleException(
+                "Missing or empty ${library.absolutePath}. Run scripts/build-android-rust.ps1 from the repository root.",
+            )
+        }
+    }
+}
+
+tasks.named("preBuild") { dependsOn(verifyChaffNative) }
 
 tasks.register("ensureNdk") {
     group = "rust"

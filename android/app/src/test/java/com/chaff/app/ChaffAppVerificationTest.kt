@@ -33,6 +33,98 @@ import java.io.File
 import java.nio.file.Files
 
 class ChaffAppVerificationTest {
+    private val appDir get() = if (File("src/main").exists()) File(".") else File("app")
+
+    private fun photo(id: Int) = "content://media/external/images/media/$id"
+
+    @Test
+    fun wave3PermissionSetsAndRevocationWithoutAdditions() {
+        assertEquals(listOf("android.permission.READ_EXTERNAL_STORAGE"), mediaPermissions(32).toList())
+        assertEquals(listOf("android.permission.READ_MEDIA_IMAGES"), mediaPermissions(33).toList())
+        assertEquals(listOf("android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"), mediaPermissions(34).toList())
+        val summary = ChaffContract.parseScanResponseJson("""
+            {"ok":true,"data":{"report":{"scanned_files":2},"duplicate_groups":[
+            {"winner":{"content_uri":"${photo(1)}","protection_locks":["CameraOriginalProtected"]},
+             "copies":[{"content_uri":"${photo(2)}","protection_locks":[]}]}]}}
+        """).getOrThrow()
+        assertFalse(summary.hasRevokedMedia(setOf(photo(1), photo(2))))
+        assertTrue(summary.hasRevokedMedia(setOf(photo(2), photo(3))))
+        assertTrue(summary.hasRevokedMedia(setOf(photo(1))))
+        assertTrue(summary.hasRevokedMedia(emptySet()))
+    }
+
+    @Test
+    fun wave3SequentialApprovalsDeduplicateAndStopOnDenial() = runBlocking {
+        val photos = (1..3001).map(::photo)
+        val prompts = mutableListOf<Int>()
+        val applied = mutableListOf<String>()
+        var busy = false
+        val completed = applyMediaBatches(
+            photos + photos, { busy = it },
+            { prompts.add(it.size); prompts.size < 3 },
+            { assertTrue(busy); applied.addAll(it) },
+        )
+        assertEquals(listOf(1500, 1500, 1), prompts)
+        assertEquals(photos.take(3000), applied)
+        assertFalse(completed)
+        assertFalse(busy)
+    }
+
+    @Test
+    fun wave3RejectInvalidUrisAndClearBusyAfterExceptions() = runBlocking {
+        var busy = false
+        for (bad in listOf("", "file:///image", "content://evil/external/images/media/1",
+            photo(0), photo(-1), photo(1) + "?id=2", photo(1) + "/2", photo(1) + "0".repeat(20))) {
+            var launched = false
+            runCatching {
+                applyMediaBatches(listOf(photo(1), bad), { busy = it }, { launched = true; true }, {})
+            }
+            assertFalse(bad, launched)
+            assertFalse(busy)
+        }
+        for (error in listOf(SecurityException(), IllegalArgumentException(), CancellationException())) {
+            val failure = runCatching {
+                applyMediaBatches(listOf(photo(1)), { busy = it }, { throw error }, {})
+            }
+            assertEquals(error, failure.exceptionOrNull())
+            assertFalse(busy)
+        }
+    }
+
+    @Test
+    fun wave3TargetAndCompileApi36() {
+        val build = appDir.resolve("build.gradle.kts").readText()
+        assertTrue(build.contains("compileSdk = 36"))
+        assertTrue(build.contains("targetSdk = 36"))
+    }
+
+    @Test
+    fun wave3PackagingRequiresNativeLibraryAndPreservesJniNames() {
+        val build = appDir.resolve("build.gradle.kts").readText()
+        assertTrue(build.contains("dependsOn(verifyChaffNative)"))
+        val rules = appDir.resolve("proguard-rules.pro").readText()
+        assertTrue(rules.contains("-keep class com.chaff.app.nativebridge.ChaffNative"))
+        assertTrue(rules.contains("native <methods>;"))
+    }
+
+    @Test
+    fun wave3PartialAccessIsDeclaredAndReselectable() {
+        val manifest = appDir.resolve("src/main/AndroidManifest.xml").readText()
+        assertTrue(manifest.contains("android.permission.READ_MEDIA_VISUAL_USER_SELECTED"))
+        val activity = source("MainActivity")
+        assertTrue(activity.contains("RequestMultiplePermissions()"))
+        assertTrue(activity.contains("Update Selected Photos"))
+    }
+
+    @Test
+    fun wave3AllMediaApprovalsUseOneBatchLauncher() {
+        val activity = source("MainActivity")
+        assertEquals(1, activity.split("MediaStore.createTrashRequest(").size - 1)
+        assertEquals(1, activity.split("MediaStore.createWriteRequest(").size - 1)
+        assertEquals(1, activity.split("StartIntentSenderForResult()").size - 1)
+    }
+
     @Test
     fun wave2SessionsExcludeSamePathAndReleaseOnCancellation() = runBlocking {
         val order = mutableListOf<String>()
@@ -124,10 +216,9 @@ class ChaffAppVerificationTest {
 
     @Test
     fun wave2TrashAndDietPublishUpdatedSummary() {
-        val actions = source("MainActivity").substringAfter("val moved = pendingTrashUris")
+        val actions = source("MainActivity").substringAfter("fun requestMediaAction(")
         assertTrue(actions.contains("ScanForegroundService.publishSummary(updatedSummary)"))
-        assertTrue(actions.substringAfter("shrinkRes.onSuccess")
-            .contains("ScanForegroundService.publishSummary(updatedSummary)"))
+        assertTrue(actions.contains("repository.updateAfterAction("))
     }
 
     @Test
@@ -1277,8 +1368,8 @@ class ChaffAppVerificationTest {
             repoSrc.contains("suspend fun checkForNewPhotosAndUpdate("),
         )
         assertTrue(
-            "Delta check must short-circuit when diffResult.missing is empty",
-            repoSrc.contains("if (diffResult.missing.isEmpty())"),
+            "A zero-addition delta must still reconcile revoked media",
+            repoSrc.contains("hasRevokedMedia("),
         )
 
         val mainCandidates = listOf(
