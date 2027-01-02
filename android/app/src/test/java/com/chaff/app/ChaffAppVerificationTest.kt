@@ -47,6 +47,10 @@ class ChaffAppVerificationTest {
             "REQ-AND-002 violation: MANAGE_EXTERNAL_STORAGE must never appear in AndroidManifest.xml",
             xml.contains("MANAGE_EXTERNAL_STORAGE", ignoreCase = true),
         )
+        assertFalse(
+            "REQ-AND-007 violation: REQUEST_IGNORE_BATTERY_OPTIMIZATIONS must never appear in AndroidManifest.xml",
+            xml.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", ignoreCase = true),
+        )
         assertTrue(
             "REQ-AND-002: READ_MEDIA_IMAGES must be declared",
             xml.contains("android.permission.READ_MEDIA_IMAGES"),
@@ -54,6 +58,22 @@ class ChaffAppVerificationTest {
         assertTrue(
             "REQ-AND-002: legacy READ_EXTERNAL_STORAGE maxSdkVersion=32 must be declared",
             xml.contains("android.permission.READ_EXTERNAL_STORAGE") && xml.contains("maxSdkVersion=\"32\""),
+        )
+        assertTrue(
+            "REQ-AND-007: FOREGROUND_SERVICE must be declared",
+            xml.contains("android.permission.FOREGROUND_SERVICE"),
+        )
+        assertTrue(
+            "REQ-AND-007: FOREGROUND_SERVICE_DATA_SYNC must be declared",
+            xml.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC"),
+        )
+        assertTrue(
+            "REQ-AND-007: POST_NOTIFICATIONS must be declared",
+            xml.contains("android.permission.POST_NOTIFICATIONS"),
+        )
+        assertTrue(
+            "REQ-AND-007: ScanForegroundService must be registered with foregroundServiceType=dataSync",
+            xml.contains("ScanForegroundService") && xml.contains("foregroundServiceType=\"dataSync\""),
         )
 
         val mergedCandidates = listOf(
@@ -68,6 +88,18 @@ class ChaffAppVerificationTest {
             assertFalse(
                 "Merged APK manifest must contain zero MANAGE_EXTERNAL_STORAGE permission",
                 mergedXml.contains("MANAGE_EXTERNAL_STORAGE", ignoreCase = true),
+            )
+            assertFalse(
+                "Merged APK manifest must contain zero REQUEST_IGNORE_BATTERY_OPTIMIZATIONS permission",
+                mergedXml.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", ignoreCase = true),
+            )
+            assertTrue(
+                "Merged APK manifest must declare FOREGROUND_SERVICE_DATA_SYNC",
+                mergedXml.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC"),
+            )
+            assertTrue(
+                "Merged APK manifest must declare ScanForegroundService dataSync type",
+                mergedXml.contains("ScanForegroundService") && mergedXml.contains("foregroundServiceType=\"dataSync\""),
             )
         }
     }
@@ -848,5 +880,40 @@ class ChaffAppVerificationTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun step7_foreground_service_timeout_and_samsung_battery_settings_policy() {
+        val serviceCandidates = listOf(
+            File("src/main/java/com/chaff/app/service/ScanForegroundService.kt"),
+            File("app/src/main/java/com/chaff/app/service/ScanForegroundService.kt"),
+        )
+        val serviceSrc = serviceCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "ScanForegroundService must override Android 15 onTimeout(startId, fgsType)",
+            serviceSrc.contains("override fun onTimeout(startId: Int, fgsType: Int)"),
+        )
+        assertTrue(
+            "onTimeout must flush the Rust cache checkpoint and call stopSelf(startId)",
+            serviceSrc.contains("flushCacheCheckpointBlocking()") && serviceSrc.contains("stopSelf(startId)"),
+        )
+        assertTrue(
+            "ScanForegroundService must expose shared StateFlow for seamless UI reconnect",
+            serviceSrc.contains("StateFlow<ScanServiceUiState>"),
+        )
+
+        val mainCandidates = listOf(
+            File("src/main/java/com/chaff/app/MainActivity.kt"),
+            File("app/src/main/java/com/chaff/app/MainActivity.kt"),
+        )
+        val mainSrc = mainCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "MainActivity must open standard ACTION_APPLICATION_DETAILS_SETTINGS",
+            mainSrc.contains("Settings.ACTION_APPLICATION_DETAILS_SETTINGS"),
+        )
+        assertFalse(
+            "MainActivity must NEVER use restricted ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+            mainSrc.contains("ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"),
+        )
     }
 }

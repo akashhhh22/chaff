@@ -58,6 +58,16 @@ class GalleryRepository(
         }
     }
 
+    /** Flushes any pending in-memory Rust ingest cache entries atomically to disk. */
+    fun flushCacheCheckpointBlocking() {
+        runCatching {
+            ChaffNative.nativeIngestChunkToCache(
+                cacheFilePath,
+                """{"entries":[],"flush_to_disk":true}""",
+            )
+        }
+    }
+
     /**
      * Executes a chunked, cancellable gallery scan backed by the Rust-owned
      * `chaff_ingest_cache.v3.json` so Kotlin never loads or passes multi-megabyte cached

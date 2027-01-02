@@ -98,6 +98,20 @@ flowchart LR
    - Rust (`crates/chaff-ffi`) owns reading, merging, pruning, and atomically checkpointing the incremental ingestion cache directly at `cache_path` passed by Kotlin. Kotlin MUST NOT load or pass multi-megabyte cached `IngestedRecord` JSON strings through `org.json.JSONObject`.
    - `nativeDiffCache(cachePath, entriesJson)` computes size-multiplicity `needs_exact_hash` flags and returns ONLY uncached/changed entry indices, `cache_hits`, and `cache_load_ms`.
    - `nativeIngestChunkToCache(cachePath, chunkJson)` ingests a batch on the bounded `rayon` pool, merges results into the Rust-managed cache, checkpoints atomically (`<cache_path>.tmp` → rename), and returns ONLY counts, warnings, and timing telemetry (`io_exif_ms`, `decode_ms`, `resize_and_features_ms`, `cache_save_ms`).
+
+### `REQ-AND-007` — Foreground Scan Service & Android 15/16/17 Lifecycle Compliance
+1. **Manifest Permissions & Service Declaration**:
+   - Declares `android.permission.FOREGROUND_SERVICE`, `android.permission.FOREGROUND_SERVICE_DATA_SYNC`, and `android.permission.POST_NOTIFICATIONS`.
+   - Still MUST NEVER declare `INTERNET`, `ACCESS_NETWORK_STATE`, `MANAGE_EXTERNAL_STORAGE`, or `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+   - Registers `.service.ScanForegroundService` with `android:exported="false"` and `android:foregroundServiceType="dataSync"`.
+2. **Seamless Reconnect & Live Notifications**:
+   - Runs the chunked Rust-cached scan so scanning continues with the app minimized or screen off.
+   - Publishes `ScanProgressState` and latest `DashboardSummary` via a shared `StateFlow` so `MainActivity` reconnects immediately when reopened.
+   - Posts an ongoing progress notification (`Scanned X / Y photos` + `Cancel` action) and a completion notification.
+3. **Android 15+ Timeout Safety (`onTimeout`)**:
+   - Overrides `onTimeout(startId: Int, fgsType: Int)` to cancel active work, flush the Rust cache checkpoint atomically, stop foreground mode, and call `stopSelf(startId)` cleanly without crashing.
+4. **Samsung One UI Battery Guidance**:
+   - Provides a subtle, non-intrusive, dismissible tip card linking to standard `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` (never restricted `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) so Samsung users can manually select **Battery → Unrestricted**.
    - `nativeFinalizeFromCache(cachePath, activeEntriesJson, optionsJson)` reads cached records directly inside Rust, refreshes `content_uri` bindings 1-to-1, runs the 6-stage planner, and returns ONLY the lean `ScanResponseDto`.
    - Legacy cache files lacking `"schema_version": 3` (or corrupt JSON) are safely ignored and rebuilt cleanly.
 5. **Material 3 Live Scan Meter & Cooperative Cancellation**:

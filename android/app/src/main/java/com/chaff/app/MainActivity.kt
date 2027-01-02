@@ -3,11 +3,13 @@ package com.chaff.app
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -59,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -88,10 +91,9 @@ import com.chaff.app.model.SmartBucket
 import com.chaff.app.model.SocialAppFilter
 import com.chaff.app.model.SocialCandidate
 import com.chaff.app.model.SocialSubGroupFilter
+import com.chaff.app.service.ScanForegroundService
 import com.chaff.app.ui.ChaffIcons
 import com.chaff.app.ui.ChaffTheme
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -137,15 +139,22 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val serviceState by ScanForegroundService.uiState.collectAsState()
+    val isScanning = serviceState.isScanning
+    val scanProgress = serviceState.progress
+
     var permissionGranted by remember { mutableStateOf(hasGalleryPermission(context)) }
     var engineVersion by remember { mutableStateOf("0.1.0") }
     var options by remember { mutableStateOf(ScanOptions()) }
-    var isScanning by remember { mutableStateOf(false) }
-    var scanProgress by remember { mutableStateOf<ScanProgressState?>(null) }
-    var activeScanJob by remember { mutableStateOf<Job?>(null) }
     var isApplyingAction by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf<DashboardSummary?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var lastAppliedCompletion by remember { mutableStateOf(0L) }
+    var pendingScanOptions by remember { mutableStateOf<ScanOptions?>(null) }
+    var showBatteryTip by remember {
+        mutableStateOf(Build.MANUFACTURER.equals("samsung", ignoreCase = true))
+    }
+
+    val errorMessage = serviceState.errorMessage
 
     var activeBucket by remember { mutableStateOf<SmartBucket?>(null) }
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -155,42 +164,50 @@ private fun ChaffRootApp(repository: GalleryRepository) {
 
     LaunchedEffect(Unit) {
         engineVersion = repository.loadEngineVersion()
-        val restored = repository.loadLastScan()
-        if (restored != null && summary == null) {
-            summary = restored
+        val liveSummary = serviceState.latestSummary
+        if (liveSummary != null) {
+            summary = liveSummary
+            lastAppliedCompletion = serviceState.completedVersion
+        } else {
+            val restored = repository.loadLastScan()
+            if (restored != null && summary == null) {
+                summary = restored
+            }
         }
+    }
+
+    LaunchedEffect(serviceState.completedVersion) {
+        val nextSummary = serviceState.latestSummary
+        if (serviceState.completedVersion > lastAppliedCompletion && nextSummary != null) {
+            summary = nextSummary
+            burstWinnerOverrides = emptyMap()
+            lastAppliedCompletion = serviceState.completedVersion
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        val pending = pendingScanOptions ?: options
+        pendingScanOptions = null
+        ScanForegroundService.startScan(context, pending)
     }
 
     fun triggerGalleryScan(currentOptions: ScanOptions = options) {
         if (isScanning) return
-        isScanning = true
-        scanProgress = ScanProgressState()
-        errorMessage = null
-        val job = scope.launch {
-            try {
-                val data = repository.scanDeviceGalleryIncrementally(
-                    options = currentOptions,
-                    onProgress = { progressSnapshot ->
-                        scanProgress = progressSnapshot
-                    },
-                )
-                summary = data
-                burstWinnerOverrides = emptyMap()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                errorMessage = err.message ?: "Unable to scan local gallery."
-            } finally {
-                isScanning = false
-                scanProgress = null
-                activeScanJob = null
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingScanOptions = currentOptions
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
         }
-        activeScanJob = job
+        ScanForegroundService.startScan(context, currentOptions)
     }
 
     fun cancelActiveScan() {
-        activeScanJob?.cancel()
+        ScanForegroundService.cancelScan(context)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -328,12 +345,21 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 isScanning = isScanning,
                 scanProgress = scanProgress,
                 errorMessage = errorMessage,
+                showBatteryTip = showBatteryTip,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
                 onOptionsChange = { updated -> options = updated },
                 onScanClick = { triggerGalleryScan(options) },
                 onCancelScanClick = { cancelActiveScan() },
+                onDismissBatteryTip = { showBatteryTip = false },
+                onOpenBatterySettings = {
+                    val settingsIntent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null),
+                    )
+                    runCatching { context.startActivity(settingsIntent) }
+                },
                 onOpenBucket = { bucket ->
                     val count = summary?.bucketCount(bucket) ?: 0
                     val canOpenEmptySocial = bucket == SmartBucket.SOCIAL && summary != null
@@ -610,10 +636,13 @@ private fun DashboardScreen(
     isScanning: Boolean,
     scanProgress: ScanProgressState?,
     errorMessage: String?,
+    showBatteryTip: Boolean,
     modifier: Modifier = Modifier,
     onOptionsChange: (ScanOptions) -> Unit,
     onScanClick: () -> Unit,
     onCancelScanClick: () -> Unit,
+    onDismissBatteryTip: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     onOpenBucket: (SmartBucket) -> Unit,
 ) {
     LazyColumn(
@@ -734,6 +763,48 @@ private fun DashboardScreen(
                         color = MaterialTheme.colorScheme.onBackground,
                         modifier = Modifier.padding(14.dp),
                     )
+                }
+            }
+        }
+
+        if (showBatteryTip) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Samsung One UI background tip",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "For uninterrupted screen-off scans, open App Info and set Battery to Unrestricted.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                onClick = onOpenBatterySettings,
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text("Open Battery Settings", style = MaterialTheme.typography.labelMedium)
+                            }
+                            TextButton(onClick = onDismissBatteryTip) {
+                                Text("Dismiss", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
                 }
             }
         }
