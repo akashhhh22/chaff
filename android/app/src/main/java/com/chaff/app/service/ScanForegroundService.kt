@@ -341,5 +341,14 @@ class ScanForegroundService : Service() {
             }
             runCatching { context.startService(intent) }
         }
+
+        fun publishSummary(summary: DashboardSummary) {
+            _uiState.update {
+                it.copy(
+                    latestSummary = summary,
+                    completedVersion = it.completedVersion + 1L,
+                )
+            }
+        }
     }
 }

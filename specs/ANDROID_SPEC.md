@@ -118,9 +118,10 @@ flowchart LR
 1. Uses `androidx.work:work-runtime-ktx:2.10.0` (Android 15 timeout-safe) with `tools:node="remove"` blocking transitive `INTERNET` and `ACCESS_NETWORK_STATE` permissions so `REQ-AND-001` stays airtight.
 2. `IncrementalScanWorker` is **opt-in (OFF by default)** and scheduled strictly with:
    - `addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)`
-   - `setRequiresBatteryNotLow(true)`
-3. Execution calls `nativeDiffCache` via `GalleryRepository.scanDeviceGalleryIncrementally`, ingests ONLY newly added/modified photos, updates `chaff_last_scan.json`, and stops cleanly.
-4. **Never deletes anything automatically**; posts a quiet summary notification ONLY when newly detected clutter exceeds the user-configured threshold (default `50 MB`) and `POST_NOTIFICATIONS` is granted.
+   - `setRequiresBatteryNotLow(true)` (background scheduled runs only; manual `"Test Now"` runs execute immediately with `Constraints.NONE` so they work even with Battery Saver ON).
+3. Execution calls `nativeDiffCache` via `GalleryRepository.scanDeviceGalleryIncrementally`, ingests ONLY newly added/modified photos, updates `chaff_last_scan.json`, immediately publishes the updated `DashboardSummary` via `ScanForegroundService.publishSummary(summary)`, and emits the new `AutoFetchStatus` (including exact `lastNewPhotosCount` and `lastTotalPhotosCount`, e.g., `"Last auto-fetch: just now · +1 new photo (total 9,111)"`) via `AutoFetchScheduler.statusFlow`.
+4. **Live Foreground Detection on Samsung One UI**: While Auto-Fetch is ON and Chaff is alive, `MainActivity` registers a debounced (~1.5s) `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` `ContentObserver` AND executes a fast delta-only check (`nativeDiffCache` → ingest & finalize ONLY if `newCount > 0`) on `Lifecycle.Event.ON_RESUME`, so taking a screenshot or receiving a photo updates the UI immediately regardless of Battery Saver state.
+5. **Never deletes anything automatically**; posts a quiet summary notification ONLY when newly detected clutter exceeds the user-configured threshold (default `50 MB`) and `POST_NOTIFICATIONS` is granted.
    - `nativeFinalizeFromCache(cachePath, activeEntriesJson, optionsJson)` reads cached records directly inside Rust, refreshes `content_uri` bindings 1-to-1, runs the 6-stage planner, and returns ONLY the lean `ScanResponseDto`.
    - Legacy cache files lacking `"schema_version": 3` (or corrupt JSON) are safely ignored and rebuilt cleanly.
 5. **Material 3 Live Scan Meter & Cooperative Cancellation**:

@@ -5,9 +5,12 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -60,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -67,6 +71,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,6 +84,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.chaff.app.data.GalleryRepository
@@ -101,6 +109,9 @@ import com.chaff.app.ui.ChaffIcons
 import com.chaff.app.ui.ChaffTheme
 import com.chaff.app.worker.AutoFetchScheduler
 import com.chaff.app.worker.AutoFetchStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -157,9 +168,9 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     var autoFetchThresholdMb by remember {
         mutableStateOf(AutoFetchScheduler.getNotifyThresholdMb(context))
     }
-    var autoFetchStatus by remember {
-        mutableStateOf(AutoFetchScheduler.loadStatus(context))
-    }
+    val autoFetchStatus by AutoFetchScheduler.statusFlow.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOptions by rememberUpdatedState(options)
     var isApplyingAction by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf<DashboardSummary?>(null) }
     var lastAppliedCompletion by remember { mutableStateOf(0L) }
@@ -177,6 +188,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     var pendingDietCandidates by remember { mutableStateOf<List<ActionCandidate>>(emptyList()) }
 
     LaunchedEffect(Unit) {
+        AutoFetchScheduler.syncStatus(context)
         engineVersion = repository.loadEngineVersion()
         val liveSummary = serviceState.latestSummary
         if (liveSummary != null) {
@@ -211,10 +223,79 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     LaunchedEffect(testWorkInfos) {
         val latest = testWorkInfos.firstOrNull() ?: return@LaunchedEffect
         if (latest.state.isFinished) {
-            autoFetchStatus = AutoFetchScheduler.loadStatus(context)
-            val refreshed = repository.loadLastScan()
-            if (refreshed != null) {
-                summary = refreshed
+            AutoFetchScheduler.syncStatus(context)
+        }
+    }
+
+    fun runForegroundDeltaCheck() {
+        if (!autoFetchEnabled || !hasGalleryPermission(context)) return
+        if (ScanForegroundService.uiState.value.isScanning) return
+        scope.launch {
+            try {
+                val delta = repository.checkForNewPhotosAndUpdate(latestOptions) ?: return@launch
+                val updated = delta.summary
+                if (delta.newPhotosCount > 0 && updated != null) {
+                    ScanForegroundService.publishSummary(updated)
+                    AutoFetchScheduler.recordRun(
+                        context = context,
+                        runEpochSecs = System.currentTimeMillis() / 1000L,
+                        newPhotosCount = delta.newPhotosCount,
+                        totalPhotosCount = delta.totalPhotosCount,
+                        summary = "${updated.scannedFiles} scanned · ${
+                            ChaffContract.formatBytes(updated.totalReclaimableBytes)
+                        } reclaimable",
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Keep foreground UI responsive; WorkManager or manual Scan can retry.
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, autoFetchEnabled, permissionGranted) {
+        var debounceJob: Job? = null
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val grantedNow = hasGalleryPermission(context)
+                permissionGranted = grantedNow
+                if (autoFetchEnabled && grantedNow) {
+                    runForegroundDeltaCheck()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+
+        val contentObserver = if (autoFetchEnabled && permissionGranted) {
+            object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean, uri: Uri?) {
+                    debounceJob?.cancel()
+                    debounceJob = scope.launch {
+                        delay(1_500L)
+                        runForegroundDeltaCheck()
+                    }
+                }
+            }.also { observer ->
+                runCatching {
+                    context.contentResolver.registerContentObserver(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        true,
+                        observer,
+                    )
+                }
+            }
+        } else {
+            null
+        }
+
+        onDispose {
+            debounceJob?.cancel()
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+            if (contentObserver != null) {
+                runCatching {
+                    context.contentResolver.unregisterContentObserver(contentObserver)
+                }
             }
         }
     }
@@ -1167,7 +1248,7 @@ private fun ScanControlsSection(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     TextButton(

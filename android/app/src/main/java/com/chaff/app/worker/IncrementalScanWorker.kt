@@ -25,7 +25,12 @@ import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.ScanOptions
 import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.service.ScanForegroundService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.text.NumberFormat
 import java.time.Duration
+import java.util.Locale
 
 /**
  * Opt-in background worker triggered by `MediaStore` content URI changes when battery is not low.
@@ -72,10 +77,12 @@ class IncrementalScanWorker(
                 onIngestedCount = { ingestedNewCount = it },
             )
             val nowSecs = System.currentTimeMillis() / 1000L
+            ScanForegroundService.publishSummary(updated)
             AutoFetchScheduler.recordRun(
                 context = ctx,
                 runEpochSecs = nowSecs,
                 newPhotosCount = ingestedNewCount,
+                totalPhotosCount = updated.scannedFiles,
                 summary = "${updated.scannedFiles} scanned · ${
                     ChaffContract.formatBytes(updated.totalReclaimableBytes)
                 } reclaimable",
@@ -181,6 +188,7 @@ class IncrementalScanWorker(
 data class AutoFetchStatus(
     val lastRunEpochSecs: Long = 0L,
     val lastNewPhotosCount: Int = 0,
+    val lastTotalPhotosCount: Int = 0,
     val lastResultSummary: String = "",
 )
 
@@ -196,11 +204,25 @@ object AutoFetchScheduler {
     private const val KEY_THRESHOLD_MB = "auto_fetch_notify_threshold_mb"
     private const val KEY_LAST_RUN_EPOCH_SECS = "auto_fetch_last_run_epoch_secs"
     private const val KEY_LAST_NEW_PHOTOS_COUNT = "auto_fetch_last_new_photos_count"
+    private const val KEY_LAST_TOTAL_PHOTOS_COUNT = "auto_fetch_last_total_photos_count"
     private const val KEY_LAST_RESULT_SUMMARY = "auto_fetch_last_result_summary"
     private const val KEY_FACE_SHIELD = "opt_face_shield"
     private const val KEY_MEME_THRESHOLD = "opt_meme_threshold"
     private const val KEY_SCREENSHOT_TTL = "opt_screenshot_ttl"
     private const val KEY_GHOST_DIET = "opt_ghost_diet"
+
+    private val _statusFlow = MutableStateFlow(AutoFetchStatus())
+    val statusFlow: StateFlow<AutoFetchStatus> = _statusFlow.asStateFlow()
+
+    internal fun publishStatus(status: AutoFetchStatus) {
+        _statusFlow.value = status
+    }
+
+    fun syncStatus(context: Context): AutoFetchStatus {
+        val loaded = loadStatus(context)
+        publishStatus(loaded)
+        return loaded
+    }
 
     fun formatStatusLine(
         status: AutoFetchStatus,
@@ -214,8 +236,19 @@ object AutoFetchScheduler {
             elapsed < 86_400L -> "${elapsed / 3_600L}h ago"
             else -> "${elapsed / 86_400L}d ago"
         }
-        val noun = if (status.lastNewPhotosCount == 1) "photo" else "photos"
-        return "Last auto-fetch: $relative · ${status.lastNewPhotosCount} new $noun"
+        val numFmt = NumberFormat.getIntegerInstance(Locale.US)
+        val deltaText = if (status.lastNewPhotosCount > 0) {
+            val noun = if (status.lastNewPhotosCount == 1) "photo" else "photos"
+            "+${numFmt.format(status.lastNewPhotosCount)} new $noun"
+        } else {
+            "0 new photos"
+        }
+        val totalSuffix = if (status.lastTotalPhotosCount > 0) {
+            " (total ${numFmt.format(status.lastTotalPhotosCount)})"
+        } else {
+            ""
+        }
+        return "Last auto-fetch: $relative · $deltaText$totalSuffix"
     }
 
     fun recordRun(
@@ -223,13 +256,25 @@ object AutoFetchScheduler {
         runEpochSecs: Long,
         newPhotosCount: Int,
         summary: String,
+        totalPhotosCount: Int = 0,
     ) {
+        val safeNew = newPhotosCount.coerceAtLeast(0)
+        val safeTotal = totalPhotosCount.coerceAtLeast(0)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putLong(KEY_LAST_RUN_EPOCH_SECS, runEpochSecs)
-            .putInt(KEY_LAST_NEW_PHOTOS_COUNT, newPhotosCount.coerceAtLeast(0))
+            .putInt(KEY_LAST_NEW_PHOTOS_COUNT, safeNew)
+            .putInt(KEY_LAST_TOTAL_PHOTOS_COUNT, safeTotal)
             .putString(KEY_LAST_RESULT_SUMMARY, summary)
             .apply()
+        publishStatus(
+            AutoFetchStatus(
+                lastRunEpochSecs = runEpochSecs,
+                lastNewPhotosCount = safeNew,
+                lastTotalPhotosCount = safeTotal,
+                lastResultSummary = summary,
+            ),
+        )
     }
 
     fun loadStatus(context: Context): AutoFetchStatus {
@@ -237,12 +282,14 @@ object AutoFetchScheduler {
         return AutoFetchStatus(
             lastRunEpochSecs = prefs.getLong(KEY_LAST_RUN_EPOCH_SECS, 0L),
             lastNewPhotosCount = prefs.getInt(KEY_LAST_NEW_PHOTOS_COUNT, 0),
+            lastTotalPhotosCount = prefs.getInt(KEY_LAST_TOTAL_PHOTOS_COUNT, 0),
             lastResultSummary = prefs.getString(KEY_LAST_RESULT_SUMMARY, "").orEmpty(),
         )
     }
 
     fun enqueueImmediateTest(context: Context) {
         val request = OneTimeWorkRequestBuilder<IncrementalScanWorker>()
+            .setConstraints(Constraints.NONE)
             .setInputData(workDataOf(KEY_IS_MANUAL_TEST to true))
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(

@@ -1013,14 +1013,18 @@ class ChaffAppVerificationTest {
             AutoFetchScheduler.formatStatusLine(AutoFetchStatus(), nowEpochSecs = 10_000L),
         )
         assertEquals(
-            "Last auto-fetch: just now · 1 new photo",
+            "Last auto-fetch: just now · +1 new photo (total 9,111)",
             AutoFetchScheduler.formatStatusLine(
-                AutoFetchStatus(lastRunEpochSecs = 9_990L, lastNewPhotosCount = 1),
+                AutoFetchStatus(
+                    lastRunEpochSecs = 9_990L,
+                    lastNewPhotosCount = 1,
+                    lastTotalPhotosCount = 9_111,
+                ),
                 nowEpochSecs = 10_000L,
             ),
         )
         assertEquals(
-            "Last auto-fetch: 5m ago · 12 new photos",
+            "Last auto-fetch: 5m ago · +12 new photos",
             AutoFetchScheduler.formatStatusLine(
                 AutoFetchStatus(lastRunEpochSecs = 9_700L, lastNewPhotosCount = 12),
                 nowEpochSecs = 10_000L,
@@ -1034,9 +1038,13 @@ class ChaffAppVerificationTest {
             ),
         )
         assertEquals(
-            "Last auto-fetch: 3d ago · 4 new photos",
+            "Last auto-fetch: 3d ago · +4 new photos (total 250)",
             AutoFetchScheduler.formatStatusLine(
-                AutoFetchStatus(lastRunEpochSecs = 1_000_000L - 3 * 86_400L, lastNewPhotosCount = 4),
+                AutoFetchStatus(
+                    lastRunEpochSecs = 1_000_000L - 3 * 86_400L,
+                    lastNewPhotosCount = 4,
+                    lastTotalPhotosCount = 250,
+                ),
                 nowEpochSecs = 1_000_000L,
             ),
         )
@@ -1048,8 +1056,11 @@ class ChaffAppVerificationTest {
         val workerSrc = workerCandidates.first { it.exists() }.readText()
         assertTrue(workerSrc.contains("KEY_LAST_RUN_EPOCH_SECS"))
         assertTrue(workerSrc.contains("KEY_LAST_NEW_PHOTOS_COUNT"))
+        assertTrue(workerSrc.contains("KEY_LAST_TOTAL_PHOTOS_COUNT"))
         assertTrue(workerSrc.contains("KEY_LAST_RESULT_SUMMARY"))
         assertTrue(workerSrc.contains("enqueueImmediateTest"))
+        assertTrue(workerSrc.contains("ScanForegroundService.publishSummary"))
+        assertTrue(workerSrc.contains("statusFlow"))
 
         val mainCandidates = listOf(
             File("src/main/java/com/chaff/app/MainActivity.kt"),
@@ -1058,6 +1069,82 @@ class ChaffAppVerificationTest {
         val mainSrc = mainCandidates.first { it.exists() }.readText()
         assertTrue(mainSrc.contains("Test Now"))
         assertTrue(mainSrc.contains("enqueueImmediateTest"))
+    }
+
+    @Test
+    fun fix_auto_fetch_live_status_flow_publish_summary_and_resume_delta_observer() {
+        val status = AutoFetchStatus(
+            lastRunEpochSecs = 1_800_000_000L,
+            lastNewPhotosCount = 1,
+            lastTotalPhotosCount = 9_111,
+            lastResultSummary = "9111 scanned · 10 MB reclaimable",
+        )
+        AutoFetchScheduler.publishStatus(status)
+        assertEquals(status, AutoFetchScheduler.statusFlow.value)
+
+        // Reset clean state so tests remain isolated
+        AutoFetchScheduler.publishStatus(AutoFetchStatus())
+
+        val serviceCandidates = listOf(
+            File("src/main/java/com/chaff/app/service/ScanForegroundService.kt"),
+            File("app/src/main/java/com/chaff/app/service/ScanForegroundService.kt"),
+        )
+        val serviceSrc = serviceCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "ScanForegroundService must expose publishSummary(summary)",
+            serviceSrc.contains("fun publishSummary(summary: DashboardSummary)"),
+        )
+
+        val repoCandidates = listOf(
+            File("src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+            File("app/src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+        )
+        val repoSrc = repoCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "GalleryRepository must provide delta-only checkForNewPhotosAndUpdate",
+            repoSrc.contains("suspend fun checkForNewPhotosAndUpdate("),
+        )
+        assertTrue(
+            "Delta check must short-circuit when diffResult.missing is empty",
+            repoSrc.contains("if (diffResult.missing.isEmpty())"),
+        )
+
+        val mainCandidates = listOf(
+            File("src/main/java/com/chaff/app/MainActivity.kt"),
+            File("app/src/main/java/com/chaff/app/MainActivity.kt"),
+        )
+        val mainSrc = mainCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "MainActivity must collect AutoFetchScheduler.statusFlow",
+            mainSrc.contains("AutoFetchScheduler.statusFlow.collectAsState()"),
+        )
+        assertTrue(
+            "MainActivity must register a MediaStore ContentObserver",
+            mainSrc.contains("ContentObserver") &&
+                mainSrc.contains("MediaStore.Images.Media.EXTERNAL_CONTENT_URI"),
+        )
+        assertTrue(
+            "MainActivity must run delta check on Lifecycle.Event.ON_RESUME",
+            mainSrc.contains("Lifecycle.Event.ON_RESUME") &&
+                mainSrc.contains("checkForNewPhotosAndUpdate"),
+        )
+        assertTrue(
+            "ContentObserver must debounce media change events (~1.5s)",
+            mainSrc.contains("1_500L") || mainSrc.contains("1500L"),
+        )
+
+        val workerCandidates = listOf(
+            File("src/main/java/com/chaff/app/worker/IncrementalScanWorker.kt"),
+            File("app/src/main/java/com/chaff/app/worker/IncrementalScanWorker.kt"),
+        )
+        val workerSrc = workerCandidates.first { it.exists() }.readText()
+        val testFnStart = workerSrc.indexOf("fun enqueueImmediateTest(")
+        assertTrue("enqueueImmediateTest must exist", testFnStart >= 0)
+        val testFnSnippet = workerSrc.substring(testFnStart, (testFnStart + 420).coerceAtMost(workerSrc.length))
+        assertFalse(
+            "Manual Test Now run must NOT require battery-not-low",
+            testFnSnippet.contains("setRequiresBatteryNotLow"),
+        )
     }
 
     @Test
