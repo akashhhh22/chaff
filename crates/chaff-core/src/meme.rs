@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ChaffConfig;
 use crate::error::ChaffError;
-use crate::hash::{GrayPreview, downscale_grayscale_max_edge};
+use crate::hash::{
+    GrayPreview, RgbPreview, SharedPreview, downscale_grayscale_max_edge,
+    resize_rgb_preview_max_edge,
+};
 use crate::model::{
     ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, MediaId, MediaItem,
     ProtectionLock,
@@ -22,6 +25,16 @@ use crate::model::{
 pub trait FaceDetector: Send + Sync {
     /// Returns estimated confidence (`0..=100`) that `image` contains a real human face.
     fn face_confidence(&self, image: &DynamicImage) -> ConfidenceScore;
+
+    /// Optional fast path using a pre-downscaled compact [`RgbPreview`] to avoid resizing full
+    /// multi-megapixel bitmaps (`REQ-ARCH-003`). Defaults to [`Self::face_confidence`].
+    fn face_confidence_from_preview(
+        &self,
+        _rgb: &RgbPreview,
+        fallback_image: &DynamicImage,
+    ) -> ConfidenceScore {
+        self.face_confidence(fallback_image)
+    }
 
     /// Returns `true` iff `config.face_shield_enabled` is `true` and [`Self::face_confidence`]
     /// meets or exceeds `config.effective_face_shield_threshold()` (`REQ-MEME-002`).
@@ -40,6 +53,22 @@ impl FaceDetector for HeuristicFaceDetector {
         let Some((w, h, rgb)) = downscale_rgb_max_edge(image, 96) else {
             return ConfidenceScore::ZERO;
         };
+        score_face_skin_oval(w, h, &rgb)
+    }
+
+    fn face_confidence_from_preview(
+        &self,
+        rgb: &RgbPreview,
+        _fallback_image: &DynamicImage,
+    ) -> ConfidenceScore {
+        let Ok(small) = resize_rgb_preview_max_edge(rgb, 96) else {
+            return ConfidenceScore::ZERO;
+        };
+        score_face_skin_oval(small.width, small.height, &small.pixels)
+    }
+}
+
+fn score_face_skin_oval(w: u32, h: u32, rgb: &[u8]) -> ConfidenceScore {
         if w < 8 || h < 8 {
             return ConfidenceScore::ZERO;
         }
@@ -131,7 +160,6 @@ impl FaceDetector for HeuristicFaceDetector {
         let detail_factor = (center_std_dev / 25.0).clamp(0.0, 1.0);
         let raw_score = (52.0 + conc_factor * 40.0 + detail_factor * 6.0).round() as u8;
         ConfidenceScore::clamped(raw_score)
-    }
 }
 
 #[inline]
@@ -157,6 +185,14 @@ pub struct NoopFaceDetector;
 
 impl FaceDetector for NoopFaceDetector {
     fn face_confidence(&self, _image: &DynamicImage) -> ConfidenceScore {
+        ConfidenceScore::ZERO
+    }
+
+    fn face_confidence_from_preview(
+        &self,
+        _rgb: &RgbPreview,
+        _fallback_image: &DynamicImage,
+    ) -> ConfidenceScore {
         ConfidenceScore::ZERO
     }
 }
@@ -358,14 +394,16 @@ fn compute_sharp_edge_density(preview: &GrayPreview) -> f64 {
     }
 }
 
-fn detect_synthetic_palette_or_aspect_points(
-    image: &DynamicImage,
+fn detect_synthetic_palette_or_aspect_from_rgb(
+    orig_w: u32,
+    orig_h: u32,
+    rgb_preview: Option<(u32, u32, &[u8])>,
     gray_preview: Option<&GrayPreview>,
 ) -> u8 {
     let mut pts = 0u8;
 
     // 1. 9-bit quantized RGB palette concentration (top-8 of 512 color bins covering >= 65% of frame)
-    if let Some((w, h, rgb)) = downscale_rgb_max_edge(image, 64) {
+    if let Some((w, h, rgb)) = rgb_preview {
         let total_px = (w as usize) * (h as usize);
         if total_px > 0 {
             let mut bins = [0u32; 512];
@@ -384,7 +422,6 @@ fn detect_synthetic_palette_or_aspect_points(
     }
 
     // 2. Canonical meme aspect ratio (1:1 or 4:5) at messaging-clamped width (<= 1080px) + sharp edges
-    let (orig_w, orig_h) = image.dimensions();
     if orig_w > 0 && orig_h > 0 && orig_w <= 1080 {
         let ratio = (orig_w as f64) / (orig_h as f64);
         let is_meme_aspect = (0.94..=1.06).contains(&ratio) || (0.75..=0.85).contains(&ratio);
@@ -395,6 +432,103 @@ fn detect_synthetic_palette_or_aspect_points(
     }
 
     pts.min(15)
+}
+
+fn detect_synthetic_palette_or_aspect_points(
+    image: &DynamicImage,
+    gray_preview: Option<&GrayPreview>,
+) -> u8 {
+    let (orig_w, orig_h) = image.dimensions();
+    let owned = downscale_rgb_max_edge(image, 64);
+    let view = owned
+        .as_ref()
+        .map(|(w, h, px)| (*w, *h, px.as_slice()));
+    detect_synthetic_palette_or_aspect_from_rgb(orig_w, orig_h, view, gray_preview)
+}
+
+/// Evaluates multi-signal `MemeScore` and `FaceDetector` strictly from a shared compact preview
+/// buffer (`<= 256px`), avoiding any redundant resizes of full multi-megapixel bitmaps (`REQ-ARCH-003`).
+pub(crate) fn evaluate_meme_from_preview(
+    item: &mut MediaItem,
+    shared: &SharedPreview,
+    full_image: &DynamicImage,
+    repeated_forward_count: usize,
+    config: &ChaffConfig,
+    face_detector: &dyn FaceDetector,
+) -> MemeAssessment {
+    let mut points: u16 = 0;
+    let mut signals = Vec::with_capacity(5);
+
+    if !item
+        .exif
+        .as_ref()
+        .is_some_and(CameraExif::has_optical_signature)
+    {
+        points += 20;
+        signals.push(MemeSignal::MissingOpticalExif);
+    }
+
+    if item.origin.is_messaging_or_downloads() || has_whatsapp_forward_filename(&item.path) {
+        points += 25;
+        signals.push(MemeSignal::MessagingOrDownloadOrigin);
+    }
+
+    let bar_pts = detect_caption_bar_points(&shared.gray);
+    if bar_pts > 0 {
+        points += u16::from(bar_pts);
+        signals.push(MemeSignal::CaptionBarAnatomy);
+    }
+
+    let small_rgb = resize_rgb_preview_max_edge(&shared.rgb, 64).ok();
+    let rgb_view = small_rgb
+        .as_ref()
+        .map(|p| (p.width, p.height, p.pixels.as_slice()));
+    let synth_pts = detect_synthetic_palette_or_aspect_from_rgb(
+        shared.orig_width,
+        shared.orig_height,
+        rgb_view,
+        Some(&shared.gray),
+    );
+    if synth_pts > 0 {
+        points += u16::from(synth_pts);
+        signals.push(MemeSignal::SyntheticPaletteOrMemeAspect);
+    }
+
+    if repeated_forward_count > 1 {
+        points += 15;
+        signals.push(MemeSignal::RepeatedForwardBoost);
+    }
+
+    let meme_score = ConfidenceScore::clamped(points.min(100) as u8);
+
+    let (face_confidence, face_shield_triggered) = if config.face_shield_enabled {
+        let conf = face_detector.face_confidence_from_preview(&shared.rgb, full_image);
+        let triggered = conf >= config.effective_face_shield_threshold();
+        if triggered {
+            item.add_protection_lock(ProtectionLock::FaceShieldProtected);
+        }
+        (conf, triggered)
+    } else {
+        (ConfidenceScore::ZERO, false)
+    };
+
+    let recommended_disposition =
+        if item.is_protected() || meme_score < config.effective_meme_threshold() {
+            Disposition::Keep
+        } else if config.meme_auto_purge {
+            Disposition::AutoPurge
+        } else {
+            Disposition::AutoTrash
+        };
+
+    MemeAssessment {
+        media_id: item.id,
+        meme_score,
+        face_confidence,
+        face_shield_triggered,
+        signals,
+        recommended_disposition,
+    }
 }
 
 /// Computes multi-signal `MemeScore(0..=100)`, evaluates [`FaceDetector`] when `config.face_shield_enabled`

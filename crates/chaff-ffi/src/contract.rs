@@ -201,6 +201,8 @@ pub struct IngestChunkRequest {
     pub face_shield_threshold: Option<u8>,
     #[serde(default)]
     pub meme_threshold: Option<u8>,
+    #[serde(default)]
+    pub flush_to_disk: Option<bool>,
 }
 
 /// FFI-safe 64-bit perceptual hash DTO encoding `dhash` and `phash` as lossless decimal strings (`REQ-AND-006`).
@@ -1015,6 +1017,18 @@ pub fn ingest_chunk_to_cache_json(cache_path: &str, chunk_json: &str) -> String 
             config.meme_score_threshold = score;
         }
 
+        let flush_to_disk = req.flush_to_disk.unwrap_or(true);
+        if req.entries.is_empty() {
+            let cache_save_ms =
+                crate::cache::merge_and_checkpoint(&path, Vec::new(), flush_to_disk)?;
+            return Ok(IngestChunkToCacheData {
+                ingested_count: 0,
+                warnings: Vec::new(),
+                timings: ChunkIngestTimings::default(),
+                cache_save_ms,
+            });
+        }
+
         let mut scan_inputs = Vec::with_capacity(req.entries.len());
         for entry in &req.entries {
             let entry_path = PathBuf::from(&entry.path);
@@ -1043,7 +1057,8 @@ pub fn ingest_chunk_to_cache_json(cache_path: &str, chunk_json: &str) -> String 
 
         let out = ingest_entries_chunk(&scan_inputs, &config, fallback_detector);
         let ingested_count = out.records.len();
-        let cache_save_ms = crate::cache::merge_and_checkpoint(&path, out.records)?;
+        let cache_save_ms =
+            crate::cache::merge_and_checkpoint(&path, out.records, flush_to_disk)?;
 
         Ok(IngestChunkToCacheData {
             ingested_count,

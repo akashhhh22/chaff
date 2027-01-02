@@ -495,4 +495,44 @@ class ChaffAppVerificationTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun step3_batched_flush_flag_and_no_sequential_fuse_exists_check() {
+        val entry = GalleryInputEntry(
+            path = "/storage/emulated/0/DCIM/Camera/IMG_B1.jpg",
+            contentUri = "content://media/external/images/media/3001",
+            sizeBytes = 900_000L,
+            modifiedEpochSecs = 1_799_000_000L,
+        )
+        val defaultJson = JSONObject(
+            ChaffContract.buildIngestChunkRequestJson(
+                batch = listOf(PendingIngestItem(entry, needsExactHash = false)),
+                options = ScanOptions(),
+            ),
+        )
+        assertTrue(defaultJson.getBoolean("flush_to_disk"))
+
+        val deferredJson = JSONObject(
+            ChaffContract.buildIngestChunkRequestJson(
+                batch = listOf(PendingIngestItem(entry, needsExactHash = false)),
+                options = ScanOptions(),
+                flushToDisk = false,
+            ),
+        )
+        assertFalse(deferredJson.getBoolean("flush_to_disk"))
+
+        val repoCandidates = listOf(
+            File("src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+            File("app/src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+        )
+        val repoSrc = repoCandidates.first { it.exists() }.readText()
+        assertFalse(
+            "queryMediaStoreEntries must not run sequential File(path).exists() FUSE checks",
+            repoSrc.contains("File(path).exists()"),
+        )
+        assertTrue(
+            "GalleryRepository must batch disk checkpoints across chunks",
+            repoSrc.contains("CHECKPOINT_EVERY_CHUNKS"),
+        )
+    }
 }

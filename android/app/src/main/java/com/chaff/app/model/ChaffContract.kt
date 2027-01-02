@@ -313,6 +313,7 @@ object ChaffContract {
     fun buildIngestChunkRequestJson(
         batch: List<PendingIngestItem>,
         options: ScanOptions,
+        flushToDisk: Boolean = true,
     ): String {
         val entriesArray = JSONArray()
         for (pending in batch) {
@@ -333,6 +334,7 @@ object ChaffContract {
             .put("entries", entriesArray)
             .put("face_shield_enabled", true)
             .put("meme_threshold", options.memeThreshold.coerceIn(0, 100))
+            .put("flush_to_disk", flushToDisk)
             .toString()
     }
 

@@ -68,8 +68,13 @@ pub struct CacheFileV3 {
 
 type CacheMap = HashMap<CacheKey, CacheEntryV3>;
 
-fn global_cache_registry() -> &'static Mutex<HashMap<PathBuf, CacheMap>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, CacheMap>>> = OnceLock::new();
+struct CacheSlot {
+    map: CacheMap,
+    dirty: bool,
+}
+
+fn global_cache_registry() -> &'static Mutex<HashMap<PathBuf, CacheSlot>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, CacheSlot>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -174,33 +179,48 @@ pub fn load_and_diff(
     let mut guard = global_cache_registry()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    guard.insert(path.to_path_buf(), map);
+    guard.insert(path.to_path_buf(), CacheSlot { map, dirty: false });
 
     (load_ms, hits, missing)
 }
 
-/// Merges newly ingested records into the cached map for `path` and atomically checkpoints to disk.
+/// Merges newly ingested records into the cached map for `path`, and checkpoints atomically to
+/// disk when `flush_to_disk` is `true` (eliminating O(N^2) rewrites across chunks).
 pub fn merge_and_checkpoint(
     path: &Path,
     new_records: Vec<IngestedRecord>,
+    flush_to_disk: bool,
 ) -> Result<u64, String> {
     let mut guard = global_cache_registry()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let map = guard
+    let slot = guard
         .entry(path.to_path_buf())
-        .or_insert_with(|| load_map_from_disk(path));
+        .or_insert_with(|| CacheSlot {
+            map: load_map_from_disk(path),
+            dirty: false,
+        });
 
-    for rec in new_records {
-        let cached = CacheEntryV3::from_record(rec);
-        map.insert(cached.key(), cached);
+    if !new_records.is_empty() {
+        for rec in new_records {
+            let cached = CacheEntryV3::from_record(rec);
+            slot.map.insert(cached.key(), cached);
+        }
+        slot.dirty = true;
     }
 
-    save_map_atomic(path, map)
+    if flush_to_disk && (slot.dirty || !path.exists()) {
+        let save_ms = save_map_atomic(path, &slot.map)?;
+        slot.dirty = false;
+        Ok(save_ms)
+    } else {
+        Ok(0)
+    }
 }
 
 /// Reads active records directly from the Rust-owned cache for `path` (reloading from disk if cold),
-/// refreshes `content_uri` bindings, prunes deleted keys if any were removed, and returns ordered records.
+/// refreshes `content_uri` bindings, prunes deleted keys if any were removed, and persists if dirty
+/// or pruned.
 pub fn resolve_active_records(
     path: &Path,
     active_entries: &[AndroidMediaEntry],
@@ -208,9 +228,12 @@ pub fn resolve_active_records(
     let mut guard = global_cache_registry()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let map = guard
+    let slot = guard
         .entry(path.to_path_buf())
-        .or_insert_with(|| load_map_from_disk(path));
+        .or_insert_with(|| CacheSlot {
+            map: load_map_from_disk(path),
+            dirty: false,
+        });
 
     let mut active_keys = HashSet::with_capacity(active_entries.len());
     let mut ordered = Vec::with_capacity(active_entries.len());
@@ -218,17 +241,17 @@ pub fn resolve_active_records(
     for entry in active_entries {
         let key = CacheKey::from_entry(entry);
         active_keys.insert(key.clone());
-        if let Some(cached) = map.get(&key) {
+        if let Some(cached) = slot.map.get(&key) {
             let mut rec = IngestedRecord::from(cached.record.clone());
             rec.content_uri = Some(entry.content_uri.clone());
             ordered.push(rec);
         }
     }
 
-    let before_len = map.len();
-    map.retain(|k, _| active_keys.contains(k));
-    if map.len() != before_len {
-        let _ = save_map_atomic(path, map);
+    let before_len = slot.map.len();
+    slot.map.retain(|k, _| active_keys.contains(k));
+    if (slot.dirty || slot.map.len() != before_len) && save_map_atomic(path, &slot.map).is_ok() {
+        slot.dirty = false;
     }
 
     ordered

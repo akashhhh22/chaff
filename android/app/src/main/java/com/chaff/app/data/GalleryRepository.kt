@@ -23,6 +23,7 @@ import com.chaff.app.model.ScanTimings
 import com.chaff.app.model.ShrinkSummary
 import com.chaff.app.nativebridge.ChaffNative
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -114,50 +115,73 @@ class GalleryRepository(
         )
 
         var newProcessedCount = 0
-        if (newTotal > 0) {
-            val safeChunkSize = chunkSize.coerceIn(16, 64)
-            for (batch in toIngest.chunked(safeChunkSize)) {
-                currentCoroutineContext().ensureActive()
+        var completedAllChunks = false
+        try {
+            if (newTotal > 0) {
+                val safeChunkSize = chunkSize.coerceIn(16, 64)
+                val batches = toIngest.chunked(safeChunkSize)
+                for ((chunkIdx, batch) in batches.withIndex()) {
+                    currentCoroutineContext().ensureActive()
 
-                val chunkReqJson = ChaffContract.buildIngestChunkRequestJson(batch, options)
-                val tChunkJni = SystemClock.elapsedRealtime()
-                val chunkRespJson = ChaffNative.nativeIngestChunkToCache(cacheFilePath, chunkReqJson)
-                jniIngestMs += (SystemClock.elapsedRealtime() - tChunkJni).coerceAtLeast(0L)
+                    val shouldFlush =
+                        ((chunkIdx + 1) % CHECKPOINT_EVERY_CHUNKS == 0) ||
+                            ((chunkIdx + 1) == batches.size)
+                    val chunkReqJson = ChaffContract.buildIngestChunkRequestJson(
+                        batch = batch,
+                        options = options,
+                        flushToDisk = shouldFlush,
+                    )
+                    val tChunkJni = SystemClock.elapsedRealtime()
+                    val chunkRespJson = ChaffNative.nativeIngestChunkToCache(cacheFilePath, chunkReqJson)
+                    jniIngestMs += (SystemClock.elapsedRealtime() - tChunkJni).coerceAtLeast(0L)
 
-                currentCoroutineContext().ensureActive()
-                val parsedChunk = ChaffContract
-                    .parseIngestChunkToCacheResponseJson(chunkRespJson)
-                    .getOrThrow()
+                    currentCoroutineContext().ensureActive()
+                    val parsedChunk = ChaffContract
+                        .parseIngestChunkToCacheResponseJson(chunkRespJson)
+                        .getOrThrow()
 
-                totalIoExifMs += parsedChunk.ioExifMs
-                totalDecodeMs += parsedChunk.decodeMs
-                totalResizeAndFeaturesMs += parsedChunk.resizeAndFeaturesMs
-                totalCacheSaveMs += parsedChunk.cacheSaveMs
-                accumulatedWarnings.addAll(parsedChunk.warnings)
-                newProcessedCount += batch.size
+                    totalIoExifMs += parsedChunk.ioExifMs
+                    totalDecodeMs += parsedChunk.decodeMs
+                    totalResizeAndFeaturesMs += parsedChunk.resizeAndFeaturesMs
+                    totalCacheSaveMs += parsedChunk.cacheSaveMs
+                    accumulatedWarnings.addAll(parsedChunk.warnings)
+                    newProcessedCount += batch.size
 
-                val nowMs = SystemClock.elapsedRealtime()
-                val totalElapsedMs = (nowMs - startedElapsedMs).coerceAtLeast(0L)
-                val ingestSecs = ((nowMs - chunkLoopStartedMs).coerceAtLeast(1L)) / 1000.0
-                val throughput = if (ingestSecs >= 0.05) {
-                    newProcessedCount / ingestSecs
-                } else {
-                    newProcessedCount.toDouble()
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val totalElapsedMs = (nowMs - startedElapsedMs).coerceAtLeast(0L)
+                    val ingestSecs = ((nowMs - chunkLoopStartedMs).coerceAtLeast(1L)) / 1000.0
+                    val throughput = if (ingestSecs >= 0.05) {
+                        newProcessedCount / ingestSecs
+                    } else {
+                        newProcessedCount.toDouble()
+                    }
+
+                    onProgress(
+                        ScanProgressState(
+                            stage = ScanStage.SCANNING_CHUNKS,
+                            processedPhotos = (cachedPhotos + newProcessedCount)
+                                .coerceAtMost(totalPhotos),
+                            totalPhotos = totalPhotos,
+                            cachedPhotos = cachedPhotos,
+                            newPhotosTotal = newTotal,
+                            newPhotosProcessed = newProcessedCount,
+                            photosPerSec = throughput,
+                            elapsedMillis = totalElapsedMs,
+                        ),
+                    )
                 }
-
-                onProgress(
-                    ScanProgressState(
-                        stage = ScanStage.SCANNING_CHUNKS,
-                        processedPhotos = (cachedPhotos + newProcessedCount)
-                            .coerceAtMost(totalPhotos),
-                        totalPhotos = totalPhotos,
-                        cachedPhotos = cachedPhotos,
-                        newPhotosTotal = newTotal,
-                        newPhotosProcessed = newProcessedCount,
-                        photosPerSec = throughput,
-                        elapsedMillis = totalElapsedMs,
-                    ),
-                )
+            }
+            completedAllChunks = true
+        } finally {
+            if (!completedAllChunks && newProcessedCount > 0) {
+                withContext(NonCancellable) {
+                    runCatching {
+                        ChaffNative.nativeIngestChunkToCache(
+                            cacheFilePath,
+                            """{"entries":[],"flush_to_disk":true}""",
+                        )
+                    }
+                }
             }
         }
 
@@ -303,7 +327,7 @@ class GalleryRepository(
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
                 val path = cursor.getString(dataCol)?.trim().orEmpty()
-                if (path.isEmpty() || !File(path).exists()) continue
+                if (path.isEmpty()) continue
 
                 val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
                 val modified = cursor.getLong(modCol).coerceAtLeast(0L)
@@ -327,6 +351,7 @@ class GalleryRepository(
 
     companion object {
         private const val DEFAULT_CHUNK_SIZE = 36
+        private const val CHECKPOINT_EVERY_CHUNKS = 6
         const val CACHE_FILENAME = "chaff_ingest_cache.v3.json"
         private const val LAST_SCAN_FILENAME = "chaff_last_scan.json"
 

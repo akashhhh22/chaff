@@ -29,9 +29,10 @@ pub use error::ChaffError;
 pub use executor::{LocalFsExecutor, MediaActionExecutor, UndoReport, execute_plan, undo_run};
 pub use exif::{parse_camera_exif_from_bytes, parse_camera_exif_from_reader};
 pub use hash::{
-    GrayPreview, center_crop_laplacian_variance, compute_dhash, compute_perceptual_hash,
-    compute_phash, downscale_grayscale, downscale_grayscale_max_edge, hash_bytes_blake3,
-    hash_reader_blake3, laplacian_sharpness_variance,
+    GrayPreview, RgbPreview, SharedPreview, center_crop_laplacian_variance, compute_dhash,
+    compute_perceptual_hash, compute_perceptual_hash_from_gray, compute_phash, downscale_grayscale,
+    downscale_grayscale_max_edge, downscale_shared_preview, hash_bytes_blake3, hash_reader_blake3,
+    laplacian_sharpness_variance, resize_gray_preview, resize_rgb_preview_max_edge,
 };
 pub use meme::{
     FaceDetector, HeuristicFaceDetector, MemeAssessment, MemeSignal, NoopFaceDetector,

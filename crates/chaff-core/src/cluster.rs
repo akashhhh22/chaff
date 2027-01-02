@@ -11,8 +11,8 @@ use crate::bktree::BkTree;
 use crate::config::ChaffConfig;
 use crate::error::ChaffError;
 use crate::hash::{
-    center_crop_laplacian_variance, compute_perceptual_hash, downscale_grayscale_max_edge,
-    laplacian_sharpness_variance,
+    GrayPreview, center_crop_laplacian_variance, compute_perceptual_hash,
+    downscale_grayscale_max_edge, laplacian_sharpness_variance,
 };
 use crate::model::{
     ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
@@ -123,16 +123,15 @@ pub struct BurstCluster {
     pub protected_retained_ids: Vec<MediaId>,
 }
 
-/// Computes deterministic [`QualityScore`] from `image` using a downscaled grayscale preview (`REQ-DUP-003`).
-pub fn score_image_quality(
-    image: &DynamicImage,
-    preview_max_edge: u32,
-) -> Result<QualityScore, ChaffError> {
-    let (orig_w, orig_h) = image.dimensions();
-    let preview = downscale_grayscale_max_edge(image, preview_max_edge)?;
+/// Computes deterministic [`QualityScore`] from a compact grayscale preview (`REQ-DUP-003`).
+pub(crate) fn score_quality_from_preview(
+    preview: &GrayPreview,
+    orig_w: u32,
+    orig_h: u32,
+) -> QualityScore {
     let global_sharpness =
         laplacian_sharpness_variance(&preview.pixels, preview.width, preview.height);
-    let center_sharpness = center_crop_laplacian_variance(&preview);
+    let center_sharpness = center_crop_laplacian_variance(preview);
 
     let total_px = preview.pixels.len().max(1) as f64;
     let mut sum_luma = 0u64;
@@ -162,7 +161,7 @@ pub fn score_image_quality(
     };
     let exposure_score = (1.0 - clip_penalty - tone_penalty).clamp(0.0, 1.0);
 
-    Ok(QualityScore {
+    QualityScore {
         center_sharpness,
         global_sharpness,
         mean_luma,
@@ -170,7 +169,17 @@ pub fn score_image_quality(
         clipped_bright_ratio,
         exposure_score,
         pixel_count: u64::from(orig_w) * u64::from(orig_h),
-    })
+    }
+}
+
+/// Computes deterministic [`QualityScore`] from `image` using a downscaled grayscale preview (`REQ-DUP-003`).
+pub fn score_image_quality(
+    image: &DynamicImage,
+    preview_max_edge: u32,
+) -> Result<QualityScore, ChaffError> {
+    let (orig_w, orig_h) = image.dimensions();
+    let preview = downscale_grayscale_max_edge(image, preview_max_edge)?;
+    Ok(score_quality_from_preview(&preview, orig_w, orig_h))
 }
 
 /// Convenience helper computing both [`PerceptualHash`] and [`QualityScore`] for a frame (`REQ-DUP-002..003`).

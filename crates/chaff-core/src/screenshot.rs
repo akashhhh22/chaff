@@ -6,21 +6,17 @@ use image::DynamicImage;
 
 use crate::config::ChaffConfig;
 use crate::error::ChaffError;
-use crate::hash::downscale_grayscale_max_edge;
+use crate::hash::{GrayPreview, downscale_grayscale_max_edge};
 use crate::model::{
     ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
     MediaItem,
 };
 
-/// Computes the fraction (`0.0..=1.0`) of downscaled preview pixels belonging to flat
-/// uniform UI regions (`REQ-SHOT-001`).
-pub fn compute_flat_ui_ratio(
-    image: &DynamicImage,
-    preview_max_edge: u32,
-) -> Result<f32, ChaffError> {
-    let preview = downscale_grayscale_max_edge(image, preview_max_edge)?;
+/// Computes the fraction (`0.0..=1.0`) of flat uniform UI pixels directly from a compact
+/// grayscale preview (`REQ-SHOT-001`).
+pub(crate) fn compute_flat_ui_ratio_from_preview(preview: &GrayPreview) -> f32 {
     if preview.width < 2 || preview.height < 2 {
-        return Ok(1.0);
+        return 1.0;
     }
 
     let stride = preview.width as usize;
@@ -43,10 +39,20 @@ pub fn compute_flat_ui_ratio(
     }
 
     if total_pairs == 0 {
-        Ok(0.0)
+        0.0
     } else {
-        Ok((flat_count as f32) / (total_pairs as f32))
+        (flat_count as f32) / (total_pairs as f32)
     }
+}
+
+/// Computes the fraction (`0.0..=1.0`) of downscaled preview pixels belonging to flat
+/// uniform UI regions (`REQ-SHOT-001`).
+pub fn compute_flat_ui_ratio(
+    image: &DynamicImage,
+    preview_max_edge: u32,
+) -> Result<f32, ChaffError> {
+    let preview = downscale_grayscale_max_edge(image, preview_max_edge)?;
+    Ok(compute_flat_ui_ratio_from_preview(&preview))
 }
 
 fn has_screenshot_filename_prefix(item: &MediaItem) -> bool {

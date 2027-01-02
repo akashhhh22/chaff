@@ -1208,3 +1208,84 @@ fn req_and_006_step2_rust_owned_cache_diff_ingest_finalize_equivalence() {
         serde_json::from_str(&diff_cache_json(&cache_path_str, "{not-json")).unwrap();
     assert!(!bad.ok);
 }
+
+/// Step 3: `flush_to_disk: false` keeps ingested chunks in memory without rewriting
+/// `chaff_ingest_cache.v3.json` until an explicit `flush_to_disk: true` (or finalize) runs.
+#[test]
+fn step3_ingest_chunk_to_cache_batches_disk_flushes_until_flush_true() {
+    let sandbox = FfiSandbox::new("step3_flush_batch");
+    let cache_path = sandbox.path().join("chaff_ingest_cache.v3.json");
+    let cache_path_str = cache_path.to_string_lossy().into_owned();
+    let now_secs = 1_800_600_000u64;
+
+    let meme_bytes = synth_meme_png(480, 480);
+    let portrait_bytes = synth_skin_portrait_png(440, 560);
+    let p1 = sandbox.write_with_mtime("WhatsApp Images/IMG-F1.png", &meme_bytes, now_secs - 200);
+    let p2 = sandbox.write_with_mtime("WhatsApp Images/IMG-F2.png", &portrait_bytes, now_secs - 100);
+
+    let e1 = AndroidMediaEntry {
+        path: p1.to_string_lossy().into_owned(),
+        content_uri: "content://media/external/images/media/2001".to_owned(),
+        size_bytes: Some(meme_bytes.len() as u64),
+        modified_epoch_secs: Some(now_secs - 200),
+        needs_exact_hash: Some(false),
+    };
+    let e2 = AndroidMediaEntry {
+        path: p2.to_string_lossy().into_owned(),
+        content_uri: "content://media/external/images/media/2002".to_owned(),
+        size_bytes: Some(portrait_bytes.len() as u64),
+        modified_epoch_secs: Some(now_secs - 100),
+        needs_exact_hash: Some(false),
+    };
+
+    // 1. Chunk 1 with flush_to_disk = false -> file MUST NOT exist on disk yet
+    let req1 = IngestChunkRequest {
+        entries: vec![e1.clone()],
+        flush_to_disk: Some(false),
+        ..IngestChunkRequest::default()
+    };
+    let r1: FfiResponse<IngestChunkToCacheData> = serde_json::from_str(
+        &ingest_chunk_to_cache_json(&cache_path_str, &serde_json::to_string(&req1).unwrap()),
+    )
+    .unwrap();
+    assert!(r1.ok);
+    assert_eq!(r1.data.unwrap().ingested_count, 1);
+    assert!(
+        !cache_path.exists(),
+        "flush_to_disk=false must defer writing chaff_ingest_cache.v3.json"
+    );
+
+    // 2. Chunk 2 with flush_to_disk = true -> both entries persisted atomically
+    let req2 = IngestChunkRequest {
+        entries: vec![e2.clone()],
+        flush_to_disk: Some(true),
+        ..IngestChunkRequest::default()
+    };
+    let r2: FfiResponse<IngestChunkToCacheData> = serde_json::from_str(
+        &ingest_chunk_to_cache_json(&cache_path_str, &serde_json::to_string(&req2).unwrap()),
+    )
+    .unwrap();
+    assert!(r2.ok);
+    assert!(cache_path.exists());
+    let disk_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(disk_json["schema_version"], 3);
+    assert_eq!(disk_json["entries"].as_array().unwrap().len(), 2);
+
+    // 3. Finalize sees both cached entries
+    let fin: FfiResponse<ScanResponseDto> = serde_json::from_str(&finalize_from_cache_json(
+        &cache_path_str,
+        &serde_json::to_string(&vec![e1, e2]).unwrap(),
+        "{}",
+    ))
+    .unwrap();
+    assert!(fin.ok);
+    assert_eq!(fin.data.unwrap().report.scanned_files, 2);
+
+    // 4. Empty entries with flush_to_disk = true (cancel checkpoint) succeeds cleanly
+    let cancel_flush: FfiResponse<IngestChunkToCacheData> = serde_json::from_str(
+        &ingest_chunk_to_cache_json(&cache_path_str, r#"{"entries":[],"flush_to_disk":true}"#),
+    )
+    .unwrap();
+    assert!(cancel_flush.ok);
+}

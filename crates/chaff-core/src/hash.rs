@@ -31,6 +31,234 @@ pub struct GrayPreview {
     pub pixels: Vec<u8>,
 }
 
+/// Compact 8-bit packed RGB24 working buffer produced by SIMD downscaling (`REQ-ARCH-003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbPreview {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Shared single-pass SIMD downscaled preview holding both RGB and grayscale views (`REQ-ARCH-003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedPreview {
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub rgb: RgbPreview,
+    pub gray: GrayPreview,
+}
+
+/// Downscales `image` once via `fast_image_resize` SIMD into a compact `<= max_edge` RGB +
+/// grayscale preview pair so feature extraction never re-reads the full bitmap (`REQ-ARCH-003`).
+pub fn downscale_shared_preview(
+    image: &DynamicImage,
+    max_edge: u32,
+) -> Result<SharedPreview, ChaffError> {
+    if max_edge == 0 {
+        return Err(ChaffError::InvalidImageDimensions {
+            width: 0,
+            height: 0,
+        });
+    }
+    let (src_w, src_h) = image.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Err(ChaffError::InvalidImageDimensions {
+            width: src_w,
+            height: src_h,
+        });
+    }
+
+    let (dst_w, dst_h) = fit_within_max_edge(src_w, src_h, max_edge);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .use_alpha(false);
+
+    let (rgb_pixels, gray_pixels) = match image {
+        DynamicImage::ImageLuma8(luma) => {
+            let src = ImageRef::new(src_w, src_h, luma.as_raw(), PixelType::U8)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let mut dst = Image::new(dst_w, dst_h, PixelType::U8);
+            resizer
+                .resize(&src, &mut dst, &options)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let g = dst.into_vec();
+            let mut r = Vec::with_capacity(g.len() * 3);
+            for &px in &g {
+                r.extend_from_slice(&[px, px, px]);
+            }
+            (r, g)
+        }
+        DynamicImage::ImageRgb8(rgb) => {
+            let src = ImageRef::new(src_w, src_h, rgb.as_raw(), PixelType::U8x3)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
+            resizer
+                .resize(&src, &mut dst, &options)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let r = dst.into_vec();
+            let g = r
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[rr, gg, bb]| rgb_to_luma(rr, gg, bb))
+                .collect();
+            (r, g)
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            let src = ImageRef::new(src_w, src_h, rgba.as_raw(), PixelType::U8x4)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let mut dst = Image::new(dst_w, dst_h, PixelType::U8x4);
+            resizer
+                .resize(&src, &mut dst, &options)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let px_count = (dst_w as usize) * (dst_h as usize);
+            let mut r = Vec::with_capacity(px_count * 3);
+            let mut g = Vec::with_capacity(px_count);
+            for &[rr, gg, bb, _] in dst.buffer().as_chunks::<4>().0 {
+                r.extend_from_slice(&[rr, gg, bb]);
+                g.push(rgb_to_luma(rr, gg, bb));
+            }
+            (r, g)
+        }
+        other => {
+            let owned_rgb = other.to_rgb8();
+            let src = ImageRef::new(src_w, src_h, owned_rgb.as_raw(), PixelType::U8x3)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
+            resizer
+                .resize(&src, &mut dst, &options)
+                .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+            let r = dst.into_vec();
+            let g = r
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[rr, gg, bb]| rgb_to_luma(rr, gg, bb))
+                .collect();
+            (r, g)
+        }
+    };
+
+    Ok(SharedPreview {
+        orig_width: src_w,
+        orig_height: src_h,
+        rgb: RgbPreview {
+            width: dst_w,
+            height: dst_h,
+            pixels: rgb_pixels,
+        },
+        gray: GrayPreview {
+            width: dst_w,
+            height: dst_h,
+            pixels: gray_pixels,
+        },
+    })
+}
+
+fn fit_within_max_edge(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u32) {
+    let longest = src_w.max(src_h);
+    if longest <= max_edge {
+        (src_w, src_h)
+    } else {
+        let scale = f64::from(max_edge) / f64::from(longest);
+        let w = ((f64::from(src_w) * scale).round() as u32).max(1);
+        let h = ((f64::from(src_h) * scale).round() as u32).max(1);
+        (w, h)
+    }
+}
+
+/// Resizes an existing compact [`GrayPreview`] to `(dst_width, dst_height)` (`REQ-ARCH-003`).
+pub fn resize_gray_preview(
+    preview: &GrayPreview,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<GrayPreview, ChaffError> {
+    if preview.width == 0 || preview.height == 0 {
+        return Err(ChaffError::InvalidImageDimensions {
+            width: preview.width,
+            height: preview.height,
+        });
+    }
+    if dst_width == 0 || dst_height == 0 {
+        return Err(ChaffError::InvalidImageDimensions {
+            width: dst_width,
+            height: dst_height,
+        });
+    }
+    if preview.width == dst_width && preview.height == dst_height {
+        return Ok(preview.clone());
+    }
+
+    let src = ImageRef::new(preview.width, preview.height, &preview.pixels, PixelType::U8)
+        .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+    let mut dst = Image::new(dst_width, dst_height, PixelType::U8);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .use_alpha(false);
+    resizer
+        .resize(&src, &mut dst, &options)
+        .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+
+    Ok(GrayPreview {
+        width: dst_width,
+        height: dst_height,
+        pixels: dst.into_vec(),
+    })
+}
+
+/// Resizes an existing compact [`RgbPreview`] preserving aspect ratio with longest side `<= max_edge`.
+pub fn resize_rgb_preview_max_edge(
+    preview: &RgbPreview,
+    max_edge: u32,
+) -> Result<RgbPreview, ChaffError> {
+    if max_edge == 0 || preview.width == 0 || preview.height == 0 {
+        return Err(ChaffError::InvalidImageDimensions {
+            width: preview.width,
+            height: preview.height,
+        });
+    }
+    let (dst_w, dst_h) = fit_within_max_edge(preview.width, preview.height, max_edge);
+    if preview.width == dst_w && preview.height == dst_h {
+        return Ok(preview.clone());
+    }
+
+    let src = ImageRef::new(
+        preview.width,
+        preview.height,
+        &preview.pixels,
+        PixelType::U8x3,
+    )
+    .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+    let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .use_alpha(false);
+    resizer
+        .resize(&src, &mut dst, &options)
+        .map_err(|e| ChaffError::ResizeFailed(e.to_string()))?;
+
+    Ok(RgbPreview {
+        width: dst_w,
+        height: dst_h,
+        pixels: dst.into_vec(),
+    })
+}
+
+/// Computes both 64-bit `dHash` and `pHash` from a compact [`GrayPreview`] (`REQ-DUP-002`).
+pub fn compute_perceptual_hash_from_gray(
+    preview: &GrayPreview,
+) -> Result<PerceptualHash, ChaffError> {
+    let g_9x8 = resize_gray_preview(preview, 9, 8)?;
+    let g_32x32 = resize_gray_preview(preview, 32, 32)?;
+    Ok(PerceptualHash::new(
+        dhash_from_9x8(&g_9x8.pixels),
+        phash_from_32x32(&g_32x32.pixels),
+    ))
+}
+
 /// Computes a 256-bit pure-Rust BLAKE3 digest over an in-memory byte slice (`REQ-DUP-001`).
 pub fn hash_bytes_blake3(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()

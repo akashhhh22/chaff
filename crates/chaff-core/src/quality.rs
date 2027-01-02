@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::ChaffConfig;
 use crate::error::ChaffError;
 use crate::hash::{
-    center_crop_laplacian_variance, downscale_grayscale_max_edge, laplacian_sharpness_variance,
+    GrayPreview, center_crop_laplacian_variance, downscale_grayscale_max_edge,
+    laplacian_sharpness_variance,
 };
 use crate::model::{
     ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
@@ -34,15 +35,11 @@ pub struct LumaStats {
     pub center_sharpness: f64,
 }
 
-/// Computes [`LumaStats`] on a memory-bounded downscaled grayscale preview (`REQ-BLUR-001..003`).
-pub fn compute_luma_stats(
-    image: &DynamicImage,
-    preview_max_edge: u32,
-) -> Result<LumaStats, ChaffError> {
-    let preview = downscale_grayscale_max_edge(image, preview_max_edge)?;
+/// Computes [`LumaStats`] directly from a compact grayscale preview (`REQ-BLUR-001..003`).
+pub(crate) fn compute_luma_stats_from_preview(preview: &GrayPreview) -> LumaStats {
     let global_sharpness =
         laplacian_sharpness_variance(&preview.pixels, preview.width, preview.height);
-    let center_sharpness = center_crop_laplacian_variance(&preview);
+    let center_sharpness = center_crop_laplacian_variance(preview);
 
     let mut hist = [0u32; 256];
     for &px in &preview.pixels {
@@ -81,7 +78,7 @@ pub fn compute_luma_stats(
     let dark_count: u64 = hist[..=12].iter().map(|&c| u64::from(c)).sum();
     let bright_count: u64 = hist[248..].iter().map(|&c| u64::from(c)).sum();
 
-    Ok(LumaStats {
+    LumaStats {
         mean_luma,
         luma_std_dev,
         p99_luma,
@@ -89,7 +86,16 @@ pub fn compute_luma_stats(
         clipped_bright_ratio: (bright_count as f64) / total_f,
         global_sharpness,
         center_sharpness,
-    })
+    }
+}
+
+/// Computes [`LumaStats`] on a memory-bounded downscaled grayscale preview (`REQ-BLUR-001..003`).
+pub fn compute_luma_stats(
+    image: &DynamicImage,
+    preview_max_edge: u32,
+) -> Result<LumaStats, ChaffError> {
+    let preview = downscale_grayscale_max_edge(image, preview_max_edge)?;
+    Ok(compute_luma_stats_from_preview(&preview))
 }
 
 /// Classifies an image into `PocketDark`, `Overexposed`, or `Blurry` (in strict precedence order

@@ -751,3 +751,84 @@ fn e2e_synthetic_phone_gallery_full_pipeline_and_lifecycle() {
     );
     assert!(wa_dup_path.exists() && pocket_path.exists() && expired_screen_path.exists());
 }
+
+/// Step 3: Single-pass `downscale_shared_preview` (`<= 256px` RGB + Gray) matches full-frame
+/// perceptual hash & face shield classification cleanly without re-resizing the source bitmap.
+#[test]
+fn step3_single_shared_preview_feature_parity() {
+    use chaff_core::{
+        FaceDetector, compute_perceptual_hash, compute_perceptual_hash_from_gray,
+        downscale_shared_preview,
+    };
+
+    let meme_img = DynamicImage::ImageRgb8(synth_captioned_meme(1200, 1200));
+    let portrait_rgb = synth_face_portrait(1000, 1250);
+    let portrait_img = DynamicImage::ImageRgb8(portrait_rgb);
+    let natural_rgb = synth_natural_photo(1280, 960, 42);
+    let natural_blur_img = DynamicImage::ImageRgb8(synth_box_blur(&natural_rgb, 4));
+    let natural_img = DynamicImage::ImageRgb8(natural_rgb);
+
+    for (label, img) in [
+        ("meme", &meme_img),
+        ("portrait", &portrait_img),
+        ("natural", &natural_img),
+    ] {
+        let shared = downscale_shared_preview(img, 256).unwrap();
+        assert!(shared.rgb.width <= 256 && shared.rgb.height <= 256);
+        assert_eq!(shared.rgb.width, shared.gray.width);
+        assert_eq!(shared.rgb.height, shared.gray.height);
+        assert_eq!(
+            shared.rgb.pixels.len(),
+            (shared.rgb.width as usize) * (shared.rgb.height as usize) * 3
+        );
+        assert_eq!(
+            shared.gray.pixels.len(),
+            (shared.gray.width as usize) * (shared.gray.height as usize)
+        );
+
+        let full_hash = compute_perceptual_hash(img).unwrap();
+        let preview_hash = compute_perceptual_hash_from_gray(&shared.gray).unwrap();
+        let d_dist = full_hash.dhash_distance(&preview_hash);
+        let p_dist = full_hash.phash_distance(&preview_hash);
+        assert!(
+            d_dist <= 2,
+            "{label} dhash drift too large (distance={d_dist}): full={full_hash:?} preview={preview_hash:?}"
+        );
+        if label != "natural" {
+            assert!(
+                p_dist <= 4,
+                "{label} phash drift too large (distance={p_dist}): full={full_hash:?} preview={preview_hash:?}"
+            );
+        }
+
+        // Face Shield heuristic parity between full-frame and shared <= 256px RGB preview
+        let full_face = HeuristicFaceDetector.face_confidence(img).get();
+        let preview_face = HeuristicFaceDetector
+            .face_confidence_from_preview(&shared.rgb, img)
+            .get();
+        assert!(
+            full_face.abs_diff(preview_face) <= 5,
+            "{label} face confidence drift too large: full={full_face} preview={preview_face}"
+        );
+    }
+
+    // Burst self-consistency: sharp and blurred copies hashed via shared preview stay clustered
+    let full_sharp = compute_perceptual_hash(&natural_img).unwrap();
+    let full_blur = compute_perceptual_hash(&natural_blur_img).unwrap();
+    let sharp_prev = downscale_shared_preview(&natural_img, 256).unwrap();
+    let blur_prev = downscale_shared_preview(&natural_blur_img, 256).unwrap();
+    let h_sharp = compute_perceptual_hash_from_gray(&sharp_prev.gray).unwrap();
+    let h_blur = compute_perceptual_hash_from_gray(&blur_prev.gray).unwrap();
+    let full_d_dist = full_sharp.dhash_distance(&full_blur);
+    let full_p_dist = full_sharp.phash_distance(&full_blur);
+    let prev_d_dist = h_sharp.dhash_distance(&h_blur);
+    let prev_p_dist = h_sharp.phash_distance(&h_blur);
+    assert!(
+        prev_d_dist.abs_diff(full_d_dist) <= 2,
+        "preview burst dhash drift {prev_d_dist} vs full {full_d_dist}"
+    );
+    assert!(
+        prev_p_dist.abs_diff(full_p_dist) <= 4,
+        "preview burst phash drift {prev_p_dist} vs full {full_p_dist}"
+    );
+}

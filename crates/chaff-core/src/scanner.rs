@@ -14,23 +14,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::cluster::{
     QualityScore, cluster_and_judge_bursts, cluster_exact_duplicates, cluster_near_duplicates,
-    score_image_quality,
+    score_quality_from_preview,
 };
 use crate::config::ChaffConfig;
 use crate::diet::plan_diet_candidates;
 use crate::error::ChaffError;
 use crate::exif::{parse_camera_exif_from_bytes, parse_camera_exif_from_reader};
-use crate::hash::{compute_perceptual_hash, hash_bytes_blake3};
+use crate::hash::{
+    compute_perceptual_hash_from_gray, downscale_shared_preview, hash_bytes_blake3,
+};
 use crate::meme::{
-    FaceDetector, MemeAssessment, MemeSignal, apply_repeated_forward_boost, evaluate_meme,
-    record_meme_assessment,
+    FaceDetector, MemeAssessment, MemeSignal, apply_repeated_forward_boost,
+    evaluate_meme_from_preview, record_meme_assessment,
 };
 use crate::model::{
     ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
     MediaItem, ProtectionLock,
 };
-use crate::quality::{LumaStats, classify_quality_defect, compute_luma_stats};
-use crate::screenshot::{compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot};
+use crate::quality::{LumaStats, classify_quality_defect, compute_luma_stats_from_preview};
+use crate::screenshot::{
+    compute_flat_ui_ratio_from_preview, evaluate_screenshot_expiration, is_screenshot,
+};
 
 const TRASH_DIR_NAME: &str = ".chaff-trash";
 const MAX_INGEST_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -335,14 +339,14 @@ fn ingest_entry(
     }
 
     let t_feat = Instant::now();
+    // Single-pass SIMD downscale into a shared <= 256px RGB + Grayscale preview buffer.
+    let shared_preview = downscale_shared_preview(&dyn_img, config.preview_max_edge.min(256))
+        .map_err(|e| warn(e.to_string()))?;
     let perceptual_hash =
-        compute_perceptual_hash(&dyn_img).map_err(|e| warn(e.to_string()))?;
-    let quality_score = score_image_quality(&dyn_img, config.preview_max_edge)
-        .map_err(|e| warn(e.to_string()))?;
-    let luma_stats = compute_luma_stats(&dyn_img, config.preview_max_edge)
-        .map_err(|e| warn(e.to_string()))?;
-    let flat_ui_ratio = compute_flat_ui_ratio(&dyn_img, config.preview_max_edge)
-        .map_err(|e| warn(e.to_string()))?;
+        compute_perceptual_hash_from_gray(&shared_preview.gray).map_err(|e| warn(e.to_string()))?;
+    let quality_score = score_quality_from_preview(&shared_preview.gray, w, h);
+    let luma_stats = compute_luma_stats_from_preview(&shared_preview.gray);
+    let flat_ui_ratio = compute_flat_ui_ratio_from_preview(&shared_preview.gray);
 
     let origin = FolderOrigin::from_path(path);
     let mut probe_item = MediaItem::new(
@@ -366,9 +370,16 @@ fn ingest_entry(
         None => fallback_face_detector,
     };
 
-    // Extract pixel-based meme & face confidence signals now, while deferring ProtectionLock
-    // attachment to finalize_ingested_records so cached records adapt to runtime options.
-    let meme_assessment = evaluate_meme(&mut probe_item, &dyn_img, 1, config, active_detector);
+    // Extract pixel-based meme & face confidence signals from the shared preview while deferring
+    // ProtectionLock attachment to finalize_ingested_records so cached records adapt to runtime options.
+    let meme_assessment = evaluate_meme_from_preview(
+        &mut probe_item,
+        &shared_preview,
+        &dyn_img,
+        1,
+        config,
+        active_detector,
+    );
     let item = MediaItem::new(
         id,
         path.to_path_buf(),
@@ -381,7 +392,8 @@ fn ingest_entry(
         perceptual_hash,
     );
 
-    // REQ-ARCH-003: explicitly drop the decoded bitmap inside the rayon worker closure.
+    // REQ-ARCH-003: explicitly drop the decoded bitmap and shared preview inside the rayon worker closure.
+    drop(shared_preview);
     drop(dyn_img);
     let resize_and_features = t_feat.elapsed();
 
