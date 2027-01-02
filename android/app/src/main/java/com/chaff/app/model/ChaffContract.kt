@@ -68,6 +68,7 @@ data class ActionCandidate(
     val confidence: Int,
     val memeScore: Int,
     val reclaimableBytes: Long,
+    val signals: List<String> = emptyList(),
 )
 
 data class ScanTimings(
@@ -359,6 +360,17 @@ object ChaffContract {
             val clutterKind = act.optString("clutter_kind", "Meme")
             val actionKind = act.optString("action_kind", "AutoTrash")
             val bucket = mapClutterToBucket(clutterKind, actionKind)
+            val signalsJson = act.optJSONArray("signals")
+            val signals = if (signalsJson != null) {
+                buildList(signalsJson.length()) {
+                    for (s in 0 until signalsJson.length()) {
+                        val tag = signalsJson.optString(s, "")
+                        if (tag.isNotBlank()) add(tag)
+                    }
+                }
+            } else {
+                emptyList()
+            }
 
             grouped.getValue(bucket).add(
                 ActionCandidate(
@@ -372,6 +384,7 @@ object ChaffContract {
                     confidence = act.optInt("confidence", 0),
                     memeScore = act.optInt("meme_score", 0),
                     reclaimableBytes = act.optLong("reclaimable_bytes", 0L),
+                    signals = signals,
                 ),
             )
         }
@@ -442,6 +455,10 @@ object ChaffContract {
         for (bucket in SmartBucket.entries) {
             val arr = JSONArray()
             for (item in summary.byBucket[bucket].orEmpty()) {
+                val signalsArr = JSONArray()
+                for (tag in item.signals) {
+                    signalsArr.put(tag)
+                }
                 arr.put(
                     JSONObject()
                         .put("media_id", item.mediaId)
@@ -452,7 +469,8 @@ object ChaffContract {
                         .put("reason", item.reason)
                         .put("confidence", item.confidence)
                         .put("meme_score", item.memeScore)
-                        .put("reclaimable_bytes", item.reclaimableBytes),
+                        .put("reclaimable_bytes", item.reclaimableBytes)
+                        .put("signals", signalsArr),
                 )
             }
             bucketsObj.put(bucket.name, arr)
@@ -495,6 +513,17 @@ object ChaffContract {
                 val item = arr.optJSONObject(i) ?: continue
                 val uri = item.optString("content_uri", "")
                 if (uri.isBlank()) continue
+                val signalsJson = item.optJSONArray("signals")
+                val signals = if (signalsJson != null) {
+                    buildList(signalsJson.length()) {
+                        for (s in 0 until signalsJson.length()) {
+                            val tag = signalsJson.optString(s, "")
+                            if (tag.isNotBlank()) add(tag)
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
                 list.add(
                     ActionCandidate(
                         mediaId = item.optString("media_id", i.toString()),
@@ -507,6 +536,7 @@ object ChaffContract {
                         confidence = item.optInt("confidence", 0),
                         memeScore = item.optInt("meme_score", 0),
                         reclaimableBytes = item.optLong("reclaimable_bytes", 0L),
+                        signals = signals,
                     ),
                 )
             }

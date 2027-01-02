@@ -151,6 +151,9 @@ pub struct PlannedUriAction {
     pub meme_score: u8,
     pub protection_locks: Vec<ProtectionLock>,
     pub reclaimable_bytes: u64,
+    /// Plain-language triggered signals (populated for meme transparency, `REQ-MEME-003`).
+    #[serde(default)]
+    pub signals: Vec<String>,
 }
 
 /// Full per-item transparency summary including shielded family photos (`REQ-AND-004`, `REQ-AND-006`).
@@ -169,6 +172,9 @@ pub struct ScannedItemSummary {
     pub clutter_kind: Option<ClutterKind>,
     pub reason: String,
     pub reclaimable_bytes: u64,
+    /// Plain-language triggered signals (populated for meme transparency, `REQ-MEME-003`).
+    #[serde(default)]
+    pub signals: Vec<String>,
 }
 
 /// Output payload inside `FfiResponse<ScanGalleryData>` (`REQ-AND-002`, `REQ-AND-004`).
@@ -626,10 +632,20 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
     for act in scan_res.plan.actions() {
         let id = act.media_id();
         let content_uri = scan_res.content_uris.get(&id).cloned();
-        let meme_score = scan_res
+        let (meme_score, signals) = scan_res
             .meme_assessments
             .get(&id)
-            .map_or(0, |m| m.meme_score.get());
+            .map_or((0, Vec::new()), |m| {
+                let tags = if act.clutter() == ClutterKind::Meme {
+                    m.signals
+                        .iter()
+                        .map(|s| s.plain_label().to_owned())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (m.meme_score.get(), tags)
+            });
         let locks: Vec<ProtectionLock> = items_by_id
             .get(&id)
             .map(|it| it.protection_locks().iter().copied().collect())
@@ -656,16 +672,25 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
             meme_score,
             protection_locks: locks,
             reclaimable_bytes: act.estimated_bytes_saved(),
+            signals,
         });
     }
 
     let mut items = Vec::with_capacity(scan_res.items.len());
     for item in &scan_res.items {
         let content_uri = scan_res.content_uris.get(&item.id).cloned();
-        let (meme_score, face_confidence) =
-            scan_res.meme_assessments.get(&item.id).map_or((0, 0), |m| {
-                (m.meme_score.get(), m.face_confidence.get())
-            });
+        let (meme_score, face_confidence, signals) =
+            scan_res
+                .meme_assessments
+                .get(&item.id)
+                .map_or((0, 0, Vec::new()), |m| {
+                    let tags = m
+                        .signals
+                        .iter()
+                        .map(|s| s.plain_label().to_owned())
+                        .collect();
+                    (m.meme_score.get(), m.face_confidence.get(), tags)
+                });
         let locks: Vec<ProtectionLock> = item.protection_locks().iter().copied().collect();
 
         let (planned_action, clutter_kind, reason, reclaimable_bytes) =
@@ -693,6 +718,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
             clutter_kind,
             reason,
             reclaimable_bytes,
+            signals,
         });
     }
 

@@ -963,19 +963,21 @@ private fun BucketReviewSheet(
                 }
             }
 
+            val columns = if (bucket == SmartBucket.MEMES) 2 else 3
             LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
+                columns = GridCells.Fixed(columns),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(380.dp),
+                    .height(420.dp),
             ) {
                 items(candidates, key = { it.contentUri }) { item ->
                     val isSelected = item.contentUri in selectedUris
                     ThumbnailCandidateTile(
                         candidate = item,
                         isSelected = isSelected,
+                        showSignals = bucket == SmartBucket.MEMES && item.signals.isNotEmpty(),
                         repository = repository,
                         onClick = { onToggleUri(item.contentUri) },
                     )
@@ -1021,6 +1023,7 @@ private fun BucketReviewSheet(
 private fun ThumbnailCandidateTile(
     candidate: ActionCandidate,
     isSelected: Boolean,
+    showSignals: Boolean,
     repository: GalleryRepository,
     onClick: () -> Unit,
 ) {
@@ -1029,80 +1032,111 @@ private fun ThumbnailCandidateTile(
     }
 
     val shape = RoundedCornerShape(10.dp)
-    Box(
+    Column(
         modifier = Modifier
-            .aspectRatio(1f)
-            .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .border(
-                width = if (isSelected) 2.dp else 1.dp,
-                color = if (isSelected) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.outline
-                },
-                shape = shape,
-            )
+            .fillMaxWidth()
             .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        val loaded = bitmap
-        if (loaded != null) {
-            Image(
-                bitmap = loaded.asImageBitmap(),
-                contentDescription = candidate.reason,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = ChaffIcons.forBucket(candidate.bucket),
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-        }
-
         Box(
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(6.dp)
-                .size(22.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(
-                    if (isSelected) {
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(
+                    width = if (isSelected) 2.dp else 1.dp,
+                    color = if (isSelected) {
                         MaterialTheme.colorScheme.primary
                     } else {
-                        Color.Black.copy(alpha = 0.45f)
+                        MaterialTheme.colorScheme.outline
                     },
+                    shape = shape,
                 ),
-            contentAlignment = Alignment.Center,
         ) {
-            if (isSelected) {
-                Icon(
-                    imageVector = ChaffIcons.Check,
-                    contentDescription = "Selected",
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(14.dp),
+            val loaded = bitmap
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded.asImageBitmap(),
+                    contentDescription = candidate.reason,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = ChaffIcons.forBucket(candidate.bucket),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(
+                        if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            Color.Black.copy(alpha = 0.45f)
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = ChaffIcons.Check,
+                        contentDescription = "Selected",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+
+            Surface(
+                color = Color.Black.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(topEnd = 8.dp),
+                modifier = Modifier.align(Alignment.BottomStart),
+            ) {
+                Text(
+                    text = ChaffContract.formatBytes(candidate.reclaimableBytes),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
         }
 
-        Surface(
-            color = Color.Black.copy(alpha = 0.65f),
-            shape = RoundedCornerShape(topEnd = 8.dp),
-            modifier = Modifier.align(Alignment.BottomStart),
-        ) {
-            Text(
-                text = ChaffContract.formatBytes(candidate.reclaimableBytes),
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-            )
+        if (showSignals) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                candidate.signals.forEach { tag ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = tag,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

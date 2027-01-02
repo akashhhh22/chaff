@@ -204,12 +204,26 @@ pub enum MemeSignal {
     MissingOpticalExif,
     /// Asset resides in `WhatsApp`/`Telegram`/`Downloads` or matches `IMG-YYYYMMDD-WA*` (`+25`).
     MessagingOrDownloadOrigin,
-    /// Top and/or bottom horizontal caption bar with uniform background + sharp glyph stroke edges (`+25..=+30`).
+    /// Top and/or bottom horizontal caption bar with uniform background + sharp seam + periodic glyph strokes (`+25..=+30`).
     CaptionBarAnatomy,
-    /// Posterized/synthetic palette concentration or messaging-clamped meme aspect ratio + text edges (`+10..=+15`).
+    /// Digital graphic/text-card structure (dominant palette + flat fills + sharp edges, optional aspect bonus) (`+10..=+15`).
     SyntheticPaletteOrMemeAspect,
     /// Asset appears multiple times across forwarded messaging/download clusters (`+15`).
     RepeatedForwardBoost,
+}
+
+impl MemeSignal {
+    /// Short plain-language label suitable for review UI badges (`REQ-MEME-003`).
+    #[must_use]
+    pub const fn plain_label(self) -> &'static str {
+        match self {
+            Self::MissingOpticalExif => "No camera EXIF",
+            Self::MessagingOrDownloadOrigin => "WhatsApp / Downloads",
+            Self::CaptionBarAnatomy => "Caption bar with text",
+            Self::SyntheticPaletteOrMemeAspect => "Graphic / text card",
+            Self::RepeatedForwardBoost => "Repeated forward",
+        }
+    }
 }
 
 /// Full multi-signal meme evaluation and Face Shield outcome for one [`MediaItem`] (`REQ-MEME-001..003`).
@@ -282,10 +296,97 @@ fn has_whatsapp_forward_filename(path: &Path) -> bool {
         || (lower.starts_with("stk-") && lower.contains("-wa"))
 }
 
-/// Checks whether rows `[y_start..y_end)` form a solid light or dark caption bar containing
-/// sharp horizontal glyph-stroke transitions (`REQ-MEME-001`).
-fn band_is_caption_bar(preview: &GrayPreview, y_start: u32, y_end: u32) -> bool {
-    if preview.width < 8 || y_end <= y_start || y_end > preview.height {
+/// Checks whether a horizontal boundary at `seam_y` cleanly separates a uniform light or dark
+/// caption bar from a distinct inner image across the width of the frame (`REQ-MEME-001`).
+fn has_sharp_horizontal_seam(preview: &GrayPreview, seam_y: usize, is_top: bool, bg_mean: f64) -> bool {
+    let w = preview.width as usize;
+    let h = preview.height as usize;
+    if w < 8 || seam_y < 2 || seam_y + 2 >= h {
+        return false;
+    }
+
+    // Step across 1px bilinear/JPEG edge blending when comparing bar interior row vs inner image row.
+    let inside_row_y = if is_top { seam_y - 1 } else { seam_y };
+    let outside_rows: [usize; 2] = if is_top {
+        [seam_y, seam_y + 1]
+    } else {
+        [seam_y - 1, seam_y - 2]
+    };
+
+    let inside_row = &preview.pixels[inside_row_y * w..(inside_row_y + 1) * w];
+    let uniform_bar_cols = inside_row
+        .iter()
+        .filter(|&&px| (f64::from(px) - bg_mean).abs() <= 20.0)
+        .count();
+    if (uniform_bar_cols as f64) / (w as f64) < 0.85 {
+        return false;
+    }
+
+    outside_rows.into_iter().any(|out_y| {
+        let out_row = &preview.pixels[out_y * w..(out_y + 1) * w];
+        let mut jumped_cols = 0usize;
+        let mut diff_sum = 0.0f64;
+        for (&in_px, &out_px) in inside_row.iter().zip(out_row.iter()) {
+            let d = f64::from(in_px.abs_diff(out_px));
+            diff_sum += d;
+            if d >= 28.0 {
+                jumped_cols += 1;
+            }
+        }
+        let jump_frac = (jumped_cols as f64) / (w as f64);
+        let mean_diff = diff_sum / (w as f64);
+        jump_frac >= 0.55 && mean_diff >= 30.0
+    })
+}
+
+/// Checks whether interior scanlines of `[y_start..y_end)` contain periodic glyph-like ink stroke
+/// runs against `bg_mean` (rejecting single lamps, frames, or smooth sky/ceiling gradients).
+fn has_periodic_text_strokes(
+    preview: &GrayPreview,
+    y_start: usize,
+    y_end: usize,
+    bg_mean: f64,
+) -> bool {
+    let w = preview.width as usize;
+    let inner_start = y_start + 2;
+    let inner_end = y_end.saturating_sub(2);
+    if w < 16 || inner_end <= inner_start {
+        return false;
+    }
+
+    let mut text_like_rows = 0usize;
+    for y in inner_start..inner_end {
+        let row = &preview.pixels[y * w..(y + 1) * w];
+        let mut ink_px = 0usize;
+        let mut stroke_runs = 0usize;
+        let mut in_ink = false;
+
+        for &px in row {
+            let is_ink = (f64::from(px) - bg_mean).abs() >= 80.0;
+            if is_ink {
+                ink_px += 1;
+                if !in_ink {
+                    stroke_runs += 1;
+                    in_ink = true;
+                }
+            } else {
+                in_ink = false;
+            }
+        }
+
+        let ink_ratio = (ink_px as f64) / (w as f64);
+        if stroke_runs >= 6 && (0.05..=0.55).contains(&ink_ratio) {
+            text_like_rows += 1;
+        }
+    }
+
+    text_like_rows >= 2
+}
+
+/// Checks whether rows `[y_start..y_end)` form a solid light or dark caption bar separated from
+/// the inner image by a sharp horizontal seam and containing periodic glyph strokes (`REQ-MEME-001`).
+fn band_is_caption_bar(preview: &GrayPreview, y_start: u32, y_end: u32, is_top: bool) -> bool {
+    if preview.width < 16 || y_end <= y_start + 4 || y_end > preview.height {
         return false;
     }
 
@@ -297,67 +398,79 @@ fn band_is_caption_bar(preview: &GrayPreview, y_start: u32, y_end: u32) -> bool 
     let mut dark_count = 0u64;
     let mut dark_sum = 0.0f64;
     let mut dark_sq = 0.0f64;
-    let mut sharp_horiz_edges = 0u64;
-    let mut horiz_steps = 0u64;
 
     for y in (y_start as usize)..(y_end as usize) {
         let row = &preview.pixels[y * stride..(y + 1) * stride];
-        for (x, &px) in row.iter().enumerate() {
+        for &px in row {
             total_px += 1;
             let pf = f64::from(px);
-            if px >= 228 {
+            if px >= 232 {
                 bright_count += 1;
                 bright_sum += pf;
                 bright_sq += pf * pf;
-            } else if px <= 28 {
+            } else if px <= 24 {
                 dark_count += 1;
                 dark_sum += pf;
                 dark_sq += pf * pf;
             }
-            if x > 0 {
-                horiz_steps += 1;
-                if px.abs_diff(row[x - 1]) >= 80 {
-                    sharp_horiz_edges += 1;
-                }
-            }
         }
     }
 
-    if total_px == 0 || horiz_steps == 0 {
+    if total_px == 0 {
         return false;
     }
 
-    let check_bg = |cnt: u64, sum: f64, sq: f64| -> bool {
+    let uniform_bg_mean = |cnt: u64, sum: f64, sq: f64| -> Option<f64> {
         let ratio = (cnt as f64) / (total_px as f64);
-        if ratio < 0.52 || cnt == 0 {
-            return false;
+        if ratio < 0.55 || cnt == 0 {
+            return None;
         }
         let mean = sum / (cnt as f64);
         let std_dev = ((sq / (cnt as f64)) - (mean * mean)).max(0.0).sqrt();
-        std_dev <= 8.5
+        (std_dev <= 8.0).then_some(mean)
     };
 
-    let has_uniform_bar_bg =
-        check_bg(bright_count, bright_sum, bright_sq) || check_bg(dark_count, dark_sum, dark_sq);
-    let edge_density = (sharp_horiz_edges as f64) / (horiz_steps as f64);
+    let Some(bg_mean) = uniform_bg_mean(bright_count, bright_sum, bright_sq)
+        .or_else(|| uniform_bg_mean(dark_count, dark_sum, dark_sq))
+    else {
+        return false;
+    };
 
-    has_uniform_bar_bg && edge_density >= 0.015
+    let seam_y = if is_top {
+        y_end as usize
+    } else {
+        y_start as usize
+    };
+    has_sharp_horizontal_seam(preview, seam_y, is_top, bg_mean)
+        && has_periodic_text_strokes(preview, y_start as usize, y_end as usize, bg_mean)
 }
 
 fn detect_caption_bar_points(preview: &GrayPreview) -> u8 {
     let h = preview.height;
-    if h < 16 {
+    if h < 24 {
         return 0;
     }
 
-    // Check top 12%..=26% and bottom 12%..=26% candidate bar heights (within spec 10%..=28%)
-    let top_has_bar = [14u32, 18, 24]
-        .into_iter()
-        .any(|pct| band_is_caption_bar(preview, 0, ((h * pct) / 100).max(2)));
-    let bot_has_bar = [14u32, 18, 24].into_iter().any(|pct| {
-        let bar_h = ((h * pct) / 100).max(2);
-        band_is_caption_bar(preview, h.saturating_sub(bar_h), h)
-    });
+    // Scan candidate bar heights across 10%..=28% (exact spec range) in 1-row steps on the <=256px preview.
+    let min_bar = ((h * 10) / 100).max(5);
+    let max_bar = ((h * 28) / 100).min(h.saturating_sub(4));
+    let step = if h > 160 { 2 } else { 1 };
+
+    let mut top_has_bar = false;
+    let mut bot_has_bar = false;
+    let mut bar_h = min_bar;
+    while bar_h <= max_bar {
+        if !top_has_bar && band_is_caption_bar(preview, 0, bar_h, true) {
+            top_has_bar = true;
+        }
+        if !bot_has_bar && band_is_caption_bar(preview, h.saturating_sub(bar_h), h, false) {
+            bot_has_bar = true;
+        }
+        if top_has_bar && bot_has_bar {
+            break;
+        }
+        bar_h += step;
+    }
 
     match (top_has_bar, bot_has_bar) {
         (true, true) => 30,
@@ -366,31 +479,36 @@ fn detect_caption_bar_points(preview: &GrayPreview) -> u8 {
     }
 }
 
-fn compute_sharp_edge_density(preview: &GrayPreview) -> f64 {
+/// Returns `(sharp_edge_density, flat_pixel_ratio)` over `preview`.
+/// Digital graphics/memes combine high flat-fill area with crisp high-contrast edges.
+fn compute_graphic_edge_and_flat_ratios(preview: &GrayPreview) -> (f64, f64) {
     if preview.width < 2 || preview.height < 2 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let stride = preview.width as usize;
     let h = preview.height as usize;
     let mut sharp = 0u64;
+    let mut flat = 0u64;
     let mut total = 0u64;
     for y in 1..h {
         let row = y * stride;
         let prev = (y - 1) * stride;
         for x in 1..stride {
             let curr = preview.pixels[row + x];
-            if curr.abs_diff(preview.pixels[row + x - 1]) >= 48
-                || curr.abs_diff(preview.pixels[prev + x]) >= 48
-            {
+            let dx = curr.abs_diff(preview.pixels[row + x - 1]);
+            let dy = curr.abs_diff(preview.pixels[prev + x]);
+            if dx >= 60 || dy >= 60 {
                 sharp += 1;
+            } else if dx <= 3 && dy <= 3 {
+                flat += 1;
             }
             total += 1;
         }
     }
     if total == 0 {
-        0.0
+        (0.0, 0.0)
     } else {
-        (sharp as f64) / (total as f64)
+        ((sharp as f64) / (total as f64), (flat as f64) / (total as f64))
     }
 }
 
@@ -400,34 +518,45 @@ fn detect_synthetic_palette_or_aspect_from_rgb(
     rgb_preview: Option<(u32, u32, &[u8])>,
     gray_preview: Option<&GrayPreview>,
 ) -> u8 {
-    let mut pts = 0u8;
+    let Some((w, h, rgb)) = rgb_preview else {
+        return 0;
+    };
+    let Some(gray) = gray_preview else {
+        return 0;
+    };
 
-    // 1. 9-bit quantized RGB palette concentration (top-8 of 512 color bins covering >= 65% of frame)
-    if let Some((w, h, rgb)) = rgb_preview {
-        let total_px = (w as usize) * (h as usize);
-        if total_px > 0 {
-            let mut bins = [0u32; 512];
-            for &[r, g, b] in rgb.as_chunks::<3>().0 {
-                let idx = (((r >> 5) as usize) << 6)
-                    | (((g >> 5) as usize) << 3)
-                    | ((b >> 5) as usize);
-                bins[idx] += 1;
-            }
-            bins.sort_unstable_by(|a, b| b.cmp(a));
-            let top8: u64 = bins[..8].iter().map(|&c| u64::from(c)).sum();
-            if (top8 as f64) / (total_px as f64) >= 0.65 {
-                pts = pts.saturating_add(10);
-            }
-        }
+    let total_px = (w as usize) * (h as usize);
+    if total_px == 0 {
+        return 0;
     }
 
-    // 2. Canonical meme aspect ratio (1:1 or 4:5) at messaging-clamped width (<= 1080px) + sharp edges
+    // 1. Require strong quantized 9-bit RGB palette concentration (top-8 of 512 bins >= 72%).
+    let mut bins = [0u32; 512];
+    for &[r, g, b] in rgb.as_chunks::<3>().0 {
+        let idx = (((r >> 5) as usize) << 6) | (((g >> 5) as usize) << 3) | ((b >> 5) as usize);
+        bins[idx] += 1;
+    }
+    bins.sort_unstable_by(|a, b| b.cmp(a));
+    let top8: u64 = bins[..8].iter().map(|&c| u64::from(c)).sum();
+    let palette_dominant = (top8 as f64) / (total_px as f64) >= 0.72;
+
+    // 2. Require true digital graphic/text-card structure: flat solid fills AND sharp high-contrast edges.
+    // Natural 1:1 / 4:5 portraits, white walls, skies, and dark rooms MUST NOT trigger here.
+    let (sharp_edge_density, flat_ratio) = compute_graphic_edge_and_flat_ratios(gray);
+    let has_graphic_structure =
+        palette_dominant && flat_ratio >= 0.60 && sharp_edge_density >= 0.035;
+
+    if !has_graphic_structure {
+        return 0;
+    }
+
+    // 3. Aspect ratio only adds a secondary bonus when genuine graphic/text-card proof already exists.
+    let mut pts = 10u8;
     if orig_w > 0 && orig_h > 0 && orig_w <= 1080 {
         let ratio = (orig_w as f64) / (orig_h as f64);
         let is_meme_aspect = (0.94..=1.06).contains(&ratio) || (0.75..=0.85).contains(&ratio);
-        let edge_dense = gray_preview.is_some_and(|g| compute_sharp_edge_density(g) >= 0.025);
-        if is_meme_aspect && edge_dense {
-            pts = pts.saturating_add(10);
+        if is_meme_aspect {
+            pts = pts.saturating_add(5);
         }
     }
 
@@ -444,6 +573,47 @@ fn detect_synthetic_palette_or_aspect_points(
         .as_ref()
         .map(|(w, h, px)| (*w, *h, px.as_slice()));
     detect_synthetic_palette_or_aspect_from_rgb(orig_w, orig_h, view, gray_preview)
+}
+
+/// Shared multi-gate meme decision rule enforcing "if unsure, keep the photo" (`REQ-MEME-001..003`).
+///
+/// - Gate 1: `meme_score >= config.effective_meme_threshold()`.
+/// - Gate 2: At least one strong visual signal (`CaptionBarAnatomy` or `SyntheticPaletteOrMemeAspect`)
+///   MUST be present (metadata/origin/forward boost alone never triggers).
+/// - Gate 3: `FolderOrigin::Camera` or optical `CameraExif` requires BOTH strong visual signals
+///   (`CaptionBarAnatomy` AND `SyntheticPaletteOrMemeAspect`).
+/// - Gate 4: Any `ProtectionLock` unconditionally forces `Disposition::Keep`.
+pub(crate) fn compute_meme_disposition(
+    item: &MediaItem,
+    signals: &[MemeSignal],
+    meme_score: ConfidenceScore,
+    config: &ChaffConfig,
+) -> Disposition {
+    if item.is_protected() || meme_score < config.effective_meme_threshold() {
+        return Disposition::Keep;
+    }
+
+    let has_caption_bar = signals.contains(&MemeSignal::CaptionBarAnatomy);
+    let has_synth_graphic = signals.contains(&MemeSignal::SyntheticPaletteOrMemeAspect);
+
+    if !has_caption_bar && !has_synth_graphic {
+        return Disposition::Keep;
+    }
+
+    let is_camera_or_optical = item.origin == crate::model::FolderOrigin::Camera
+        || item
+            .exif
+            .as_ref()
+            .is_some_and(CameraExif::has_optical_signature);
+    if is_camera_or_optical && !(has_caption_bar && has_synth_graphic) {
+        return Disposition::Keep;
+    }
+
+    if config.meme_auto_purge {
+        Disposition::AutoPurge
+    } else {
+        Disposition::AutoTrash
+    }
 }
 
 /// Evaluates multi-signal `MemeScore` and `FaceDetector` strictly from a shared compact preview
@@ -512,14 +682,7 @@ pub(crate) fn evaluate_meme_from_preview(
         (ConfidenceScore::ZERO, false)
     };
 
-    let recommended_disposition =
-        if item.is_protected() || meme_score < config.effective_meme_threshold() {
-            Disposition::Keep
-        } else if config.meme_auto_purge {
-            Disposition::AutoPurge
-        } else {
-            Disposition::AutoTrash
-        };
+    let recommended_disposition = compute_meme_disposition(item, &signals, meme_score, config);
 
     MemeAssessment {
         media_id: item.id,
@@ -572,7 +735,7 @@ pub fn evaluate_meme(
         }
     }
 
-    // Signal 4: Synthetic palette / meme aspect ratio + text edges (+10..=+15)
+    // Signal 4: Synthetic graphic / text-card structure (+10..=+15)
     let synth_pts = detect_synthetic_palette_or_aspect_points(img, gray_preview.as_ref());
     if synth_pts > 0 {
         points += u16::from(synth_pts);
@@ -599,13 +762,7 @@ pub fn evaluate_meme(
         (ConfidenceScore::ZERO, false)
     };
 
-    let recommended_disposition = if item.is_protected() || meme_score < config.effective_meme_threshold() {
-        Disposition::Keep
-    } else if config.meme_auto_purge {
-        Disposition::AutoPurge
-    } else {
-        Disposition::AutoTrash
-    };
+    let recommended_disposition = compute_meme_disposition(item, &signals, meme_score, config);
 
     MemeAssessment {
         media_id: item.id,
@@ -632,32 +789,51 @@ pub(crate) fn apply_repeated_forward_boost(
     }
 
     assessment.recommended_disposition =
-        if item.is_protected() || assessment.meme_score < config.effective_meme_threshold() {
-            Disposition::Keep
-        } else if config.meme_auto_purge {
-            Disposition::AutoPurge
-        } else {
-            Disposition::AutoTrash
-        };
+        compute_meme_disposition(item, &assessment.signals, assessment.meme_score, config);
 }
 
 /// Records a single [`MemeAssessment`] into `plan`, honoring `config.meme_auto_purge` (`AutoPurge` vs.
-/// `AutoTrash` default) while enforcing all [`ProtectionLock`] invariants (`REQ-MEME-002..003`).
+/// `AutoTrash` default) while enforcing all multi-gate rules and [`ProtectionLock`] invariants (`REQ-MEME-001..003`).
 pub fn record_meme_assessment(
     plan: &mut ActionPlan,
     item: &MediaItem,
     assessment: &MemeAssessment,
     config: &ChaffConfig,
 ) -> Result<Disposition, ChaffError> {
-    if assessment.meme_score < config.effective_meme_threshold() {
+    let proposed =
+        compute_meme_disposition(item, &assessment.signals, assessment.meme_score, config);
+    if proposed == Disposition::Keep {
+        // Still allow ActionPlan to track protected_skipped when an item would have passed every
+        // meme gate except for its ProtectionLock.
+        if item.is_protected() {
+            let has_caption_bar = assessment.signals.contains(&MemeSignal::CaptionBarAnatomy);
+            let has_synth_graphic = assessment
+                .signals
+                .contains(&MemeSignal::SyntheticPaletteOrMemeAspect);
+            let is_camera_or_optical = item.origin == crate::model::FolderOrigin::Camera
+                || item
+                    .exif
+                    .as_ref()
+                    .is_some_and(CameraExif::has_optical_signature);
+            let passes_visual_gates = (has_caption_bar || has_synth_graphic)
+                && (!is_camera_or_optical || (has_caption_bar && has_synth_graphic));
+            if assessment.meme_score >= config.effective_meme_threshold() && passes_visual_gates {
+                let target_disp = if config.meme_auto_purge {
+                    Disposition::AutoPurge
+                } else {
+                    Disposition::AutoTrash
+                };
+                return plan.evaluate_candidate(
+                    item,
+                    target_disp,
+                    ClutterKind::Meme,
+                    assessment.meme_score,
+                    item.byte_size,
+                );
+            }
+        }
         return Ok(Disposition::Keep);
     }
-
-    let proposed = if config.meme_auto_purge {
-        Disposition::AutoPurge
-    } else {
-        Disposition::AutoTrash
-    };
 
     plan.evaluate_candidate(
         item,

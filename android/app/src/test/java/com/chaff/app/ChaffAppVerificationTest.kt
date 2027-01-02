@@ -535,4 +535,76 @@ class ChaffAppVerificationTest {
             repoSrc.contains("CHECKPOINT_EVERY_CHUNKS"),
         )
     }
+
+    @Test
+    fun step4_meme_signal_tags_parse_and_persist_roundtrip() {
+        val sampleResponse = """
+            {
+              "ok": true,
+              "data": {
+                "run_id": "step4-signals",
+                "trash_uris": ["content://media/external/images/media/901"],
+                "diet_paths": [],
+                "actions": [
+                  {
+                    "media_id": "901",
+                    "path": "/storage/emulated/0/WhatsApp Images/IMG-20261231-WA0901.jpg",
+                    "content_uri": "content://media/external/images/media/901",
+                    "action_kind": "AutoTrash",
+                    "clutter_kind": "Meme",
+                    "reason": "Forwarded/captioned meme candidate (MemeScore 90/100)",
+                    "confidence": 90,
+                    "meme_score": 90,
+                    "protection_locks": [],
+                    "reclaimable_bytes": 320000,
+                    "signals": [
+                      "No camera EXIF",
+                      "WhatsApp / Downloads",
+                      "Caption bar with text",
+                      "Graphic / text card"
+                    ]
+                  }
+                ],
+                "items": [],
+                "report": {
+                  "scanned_files": 1,
+                  "protected_items": 0,
+                  "face_shielded_items": 0,
+                  "exact_duplicates": 0,
+                  "near_duplicates": 0,
+                  "burst_rejects": 0,
+                  "memes": 1,
+                  "pocket_dark": 0,
+                  "overexposed": 0,
+                  "blurry": 0,
+                  "expired_screenshots": 0,
+                  "ghost_diet_candidates": 0,
+                  "total_planned_actions": 1,
+                  "total_reclaimable_bytes": 320000,
+                  "warnings_count": 0
+                },
+                "warnings": []
+              }
+            }
+        """.trimIndent()
+
+        val parsed = ChaffContract.parseScanResponseJson(sampleResponse).getOrThrow()
+        val expectedTags = listOf(
+            "No camera EXIF",
+            "WhatsApp / Downloads",
+            "Caption bar with text",
+            "Graphic / text card",
+        )
+        assertEquals(expectedTags, parsed.byBucket.getValue(SmartBucket.MEMES).single().signals)
+
+        val tempDir = Files.createTempDirectory("chaff_step4_signals").toFile()
+        try {
+            val store = LastScanStore(File(tempDir, "chaff_last_scan.json"))
+            store.save(parsed)
+            val reloaded = store.load()
+            assertEquals(expectedTags, reloaded?.byBucket?.getValue(SmartBucket.MEMES)?.single()?.signals)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

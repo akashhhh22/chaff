@@ -166,14 +166,23 @@ Screenshots are governed by an ephemeral Time-To-Live policy (`screenshot_ttl_se
 
 ## 6. Meme Intelligence & Face Shield Requirements (`REQ-MEME-*`)
 
-### `REQ-MEME-001` — Multi-Signal `MemeScore(0..=100)`
-Compute `MemeScore(pub ConfidenceScore)` (`0..=100`) by summing saturating weighted integer/float sub-signals:
+### `REQ-MEME-001` — Multi-Signal `MemeScore(0..=100)` & Multi-Gate Decision Rule
+Core safety invariant: **"If unsure, keep the photo."**
+
+Compute `MemeScore(pub ConfidenceScore)` (`0..=100`) by summing saturating weighted sub-signals:
 1. **No Camera EXIF (`+20`)**: Missing optical `CameraExif` (`!has_optical_signature()`).
 2. **Messaging / Download Origin (`+25`)**: `FolderOrigin` in `{WhatsApp, Telegram, Downloads}`.
-3. **Top/Bottom Caption-Bar Variance + Text Edges (`0..=+30`)**: Presence of a solid white (`mean_luma >= 235`, low background variance) or solid black (`mean_luma <= 20`) horizontal band in the top `10%..=28%` and/or bottom `10%..=28%` of the frame containing high-density interior high-contrast glyph edges (text strokes), OR classic bold outlined overlay macro text strokes in top/bottom bands.
-4. **Synthetic Palette / Aspect Ratio (`0..=+15`)**: Quantized 6-bit RGB color histogram dominance (top-16 bins covering `>= 65%` of pixels, typical of templates/comics/infographics) or canonical square/meme macro aspect ratios (`1:1`, `4:5`, `9:16` at messaging-clamped resolutions `<= 1600px`).
+3. **Top/Bottom Caption-Bar Anatomy (`0..=+30`)**: Presence of a solid white (`luma >= 232`, low background variance) or solid black (`luma <= 24`, low background variance) horizontal band in the top `10%..=28%` and/or bottom `10%..=28%` of the frame that MUST satisfy BOTH:
+   - a **sharp horizontal seam** separating the uniform bar from the inner image across the frame width (preventing natural bright skies and dark ceilings from triggering); AND
+   - **periodic glyph-like stroke transitions** inside the bar (multiple horizontal ink-stroke runs across multiple interior scanlines, preventing a single light fixture, shelf, or tree branch from triggering).
+4. **Synthetic Graphic / Text-Card Structure (`0..=+15`)**: True digital graphic/text-card structure requiring strong quantized palette dominance AND sharp graphic/text edge density combined with flat/constant fill regions. Messaging-clamped aspect ratios (`1:1`, `4:5`) alone MUST NOT penalize normal portraits or minimalist photographs; aspect ratio may only contribute as a minor bonus when graphic/text-card characteristics are already present.
 5. **Repeated Forward Boost (`+15`)**: Item belongs to an exact or near-duplicate cluster (`cluster_size >= 2`) appearing across `WhatsApp`/`Telegram`/`Downloads` (forwarded viral media).
-- Total score is clamped to `0..=100` via `ConfidenceScore::clamped`. Items with `MemeScore >= meme_threshold` (default `70`) qualify as meme candidates.
+
+Total score is clamped to `0..=100` via `ConfidenceScore::clamped`. Classification into `AutoTrash`/`AutoPurge` MUST satisfy ALL gates (even after `RepeatedForwardBoost` or lowered `meme_threshold`):
+- **Gate 1 (Threshold)**: `MemeScore >= meme_threshold` (default `70`).
+- **Gate 2 (No Metadata-Only Trigger)**: Metadata/origin signals (`MissingOpticalExif`, `MessagingOrDownloadOrigin`, `RepeatedForwardBoost`) MUST NEVER classify an image as a meme without at least one strong visual meme signal (`CaptionBarAnatomy` or `SyntheticPaletteOrMemeAspect`).
+- **Gate 3 (Camera / Optical EXIF Hard Guard)**: Items with `FolderOrigin::Camera` OR optical `CameraExif::has_optical_signature()` are NEVER marked as memes unless strong visual meme proof exists (`CaptionBarAnatomy` AND `SyntheticPaletteOrMemeAspect`: explicit caption-bar boundary + high text-stroke density + non-natural graphic structure).
+- **Gate 4 (Protection Locks)**: Any `ProtectionLock` (`FaceShieldProtected`, `UserPinned`, `CameraOriginalProtected`, `BurstWinner`) unconditionally overrides meme classification to `Keep`.
 
 ### `REQ-MEME-002` — Pluggable `FaceDetector` Trait & `FaceShieldProtected` Lock
 To guarantee real family/friend photos received over WhatsApp or Telegram (which strip EXIF) are **NEVER** mistaken for memes and auto-deleted:
@@ -192,9 +201,10 @@ To guarantee real family/friend photos received over WhatsApp or Telegram (which
 3. `ProtectionLock::FaceShieldProtected` unconditionally overrides `MemeScore` (even `MemeScore == 100`), preventing any `TrashMeme` or `PurgeMeme` action from being planned or executed.
 
 ### `REQ-MEME-003` — Automatic Meme Deletion Policy (`StageToTrash` Default, Opt-In `AutoPurge`)
-Unlocked items (`protection_locks.is_empty()`) with `MemeScore >= meme_threshold`:
+Unlocked items (`protection_locks.is_empty()`) that pass all multi-gate rules in `REQ-MEME-001` (`MemeScore >= meme_threshold`, strong visual proof, and Camera/EXIF hard guard):
 - Under default policy (`MemePolicy::StageToTrash` / `DeletionMode::StageToTrash`), are scheduled as `ActionKind::TrashMeme` and moved reversibly to `.chaff-trash/<run-id>/` with full `UndoManifest` recovery.
 - Under explicit opt-in (`MemePolicy::AutoPurge` combined with `DeletionMode::AutoPurge`), are scheduled as `ActionKind::PurgeMeme` for permanent removal—while STILL enforcing `ProtectionLock` (`FaceShieldProtected` items remain untouched).
+- Review UIs MUST surface the exact triggered meme signals as plain-language tags on each flagged meme item for user transparency.
 
 ---
 

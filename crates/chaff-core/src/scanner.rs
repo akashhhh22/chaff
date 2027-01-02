@@ -645,7 +645,7 @@ pub fn finalize_ingested_records(
                     && !item.is_protected()
                     && meme_by_id
                         .get(&c.winner_id)
-                        .is_some_and(|m| m.meme_score >= config.effective_meme_threshold());
+                        .is_some_and(|m| m.recommended_disposition != Disposition::Keep);
                 let is_expired_screen = evaluate_screenshot_expiration(
                     item,
                     flat_ui_by_id.get(&c.winner_id).copied(),

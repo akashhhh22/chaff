@@ -488,3 +488,288 @@ fn edge_wa_filename_pattern_in_other_folder_and_pre_existing_locks_preserved() {
     assert_eq!(plan.actions()[0].kind(), ActionKind::AutoPurge);
     assert_eq!(plan.protected_skipped(), 1);
 }
+
+// ===========================================================================
+// Step 4 False-Positive Regression Tests (`REQ-MEME-001..003`)
+// ===========================================================================
+
+/// (a) WhatsApp outdoor photo with bright overcast white sky + dark green/brown trees
+/// poking into the upper band: MUST stay Keep (no false CaptionBarAnatomy or synthetic penalty).
+fn synth_whatsapp_outdoor_white_sky_trees(w: u32, h: u32) -> RgbImage {
+    let mut state: u32 = 0x5EED_0001;
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        let fy = f64::from(y) / f64::from(h.max(1));
+        for x in 0..w {
+            let fx = f64::from(x) / f64::from(w.max(1));
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = i32::from((state >> 24) as u8 % 7) - 3;
+
+            // Jagged treeline poking into bottom of top 22% sky band (classic bright-sky false positive)
+            let treeline = 0.21
+                + 0.055 * (fx * 19.0).sin()
+                + 0.035 * (fx * 47.0).cos()
+                + 0.025 * (fx * 89.0).sin();
+
+            // Sparse thin dark tree branches poking upward inside top white sky
+            let branch = y > (h * 11) / 100
+                && y < (h * 28) / 100
+                && (x % 48 < 5)
+                && ((x / 48) % 3 != 0);
+
+            let rgb = if fy < treeline && !branch {
+                // Uniform bright overcast white sky (~242-252)
+                let v = (244 + grain).clamp(236, 255) as u8;
+                Rgb([v, v, (v.saturating_add(1))])
+            } else if fy < 0.68 {
+                // Dark green/brown foliage & branches with natural texture
+                let tex = ((fx * 37.0).sin() * 18.0 + (fy * 53.0).cos() * 14.0) as i32;
+                let r = (38 + tex + grain).clamp(12, 110) as u8;
+                let g = (74 + tex + grain).clamp(24, 150) as u8;
+                let b = (30 + tex / 2 + grain).clamp(10, 90) as u8;
+                Rgb([r, g, b])
+            } else {
+                // Ground/grass continuous gradient
+                let tex = ((fx * 23.0).cos() * 15.0 + (fy * 31.0).sin() * 12.0) as i32;
+                let r = (68 + tex + grain).clamp(25, 160) as u8;
+                let g = (98 + tex + grain).clamp(35, 185) as u8;
+                let b = (42 + tex / 2 + grain).clamp(15, 120) as u8;
+                Rgb([r, g, b])
+            };
+            img.put_pixel(x, y, rgb);
+        }
+    }
+    img
+}
+
+/// (b) WhatsApp night indoor photo with dark ceiling/top band + warm lamp highlight & doorway edges.
+fn synth_whatsapp_night_indoor_dark_top(w: u32, h: u32) -> RgbImage {
+    let mut state: u32 = 0x5EED_0002;
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        let fy = f64::from(y) / f64::from(h.max(1));
+        for x in 0..w {
+            let fx = f64::from(x) / f64::from(w.max(1));
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = i32::from((state >> 24) as u8 % 9) - 4;
+
+            // Single ceiling lamp fixture & tiny hanging cord in dark upper band
+            let lamp_dx = (fx - 0.50) * f64::from(w);
+            let lamp_dy = (fy - 0.14) * f64::from(h);
+            let in_lamp = lamp_dx * lamp_dx + lamp_dy * lamp_dy < (f64::from(w) * 0.04).powi(2);
+
+            let rgb = if in_lamp {
+                Rgb([245, 224, 175])
+            } else if fy < 0.24 {
+                // Dark indoor ceiling
+                let r = (14 + grain).clamp(4, 26) as u8;
+                let g = (13 + grain).clamp(4, 24) as u8;
+                let b = (16 + grain).clamp(5, 28) as u8;
+                Rgb([r, g, b])
+            } else {
+                // Dimly lit indoor wall & furniture with soft warm gradient
+                let warm = ((1.0 - (fx - 0.5).abs() * 1.4) * 55.0).max(0.0) as i32;
+                let r = (58 + warm + grain).clamp(20, 170) as u8;
+                let g = (44 + warm / 2 + grain).clamp(15, 130) as u8;
+                let b = (36 + warm / 3 + grain).clamp(12, 110) as u8;
+                Rgb([r, g, b])
+            };
+            img.put_pixel(x, y, rgb);
+        }
+    }
+    img
+}
+
+/// (c) 4:5 Instagram portrait (800x1000) without camera EXIF and with textured clothing/background
+/// (NO Face Shield used in test, verifying aspect ratio + textured edges alone never trigger Meme).
+fn synth_instagram_4x5_portrait(w: u32, h: u32) -> RgbImage {
+    let mut state: u32 = 0x5EED_0003;
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        let fy = f64::from(y) / f64::from(h.max(1));
+        for x in 0..w {
+            let fx = f64::from(x) / f64::from(w.max(1));
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = i32::from((state >> 24) as u8 % 15) - 7;
+
+            // Fine textured scarf/jacket/bokeh background (cool neutral tones, non-graphic continuous tone)
+            let dx = fx - 0.5;
+            let dy = fy - 0.42;
+            let dist = (dx * dx * 1.4 + dy * dy).sqrt();
+            let weave = if y > (h * 58) / 100 && ((x / 3) + (y / 3)).is_multiple_of(2) {
+                26
+            } else {
+                -18
+            };
+            let bg = ((1.0 - dist.min(1.0)) * 95.0) as i32;
+            let r = (72 + bg + weave + grain).clamp(18, 225) as u8;
+            let g = (84 + bg / 2 + weave + grain).clamp(22, 225) as u8;
+            let b = (98 + bg / 2 + weave + grain).clamp(25, 235) as u8;
+            img.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    img
+}
+
+/// (d) Camera original photo showing a bright white minimalist wall with subtle lighting falloff
+/// and dark baseboard/frame edge at the bottom.
+fn synth_camera_white_wall(w: u32, h: u32) -> RgbImage {
+    let mut state: u32 = 0x5EED_0004;
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        let fy = f64::from(y) / f64::from(h.max(1));
+        for x in 0..w {
+            let fx = f64::from(x) / f64::from(w.max(1));
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = i32::from((state >> 24) as u8 % 5) - 2;
+            let falloff = (fy * 14.0 + (fx - 0.5).abs() * 10.0) as i32;
+            let rgb = if fy > 0.88 {
+                let v = (48 + grain).clamp(28, 70) as u8;
+                Rgb([v, v.saturating_sub(4), v.saturating_sub(8)])
+            } else {
+                let v = (248 - falloff + grain).clamp(220, 255) as u8;
+                Rgb([v, v.saturating_sub(2), v.saturating_sub(5)])
+            };
+            img.put_pixel(x, y, rgb);
+        }
+    }
+    img
+}
+
+#[test]
+fn step4_whatsapp_outdoor_white_sky_trees_stays_keep() {
+    // Lower threshold to 45 too, verifying metadata + forward boost alone STILL cannot trigger Keep->Trash!
+    let config = ChaffConfig {
+        meme_threshold: ConfidenceScore::new(45),
+        meme_score_threshold: ConfidenceScore::new(45),
+        ..ChaffConfig::default()
+    };
+    let rgb = synth_whatsapp_outdoor_white_sky_trees(800, 1000);
+    let (mut item, dyn_img) =
+        make_media_item("WhatsApp Images/IMG-20261231-WA0101.jpg", &rgb, None);
+    let assess = evaluate_meme(&mut item, &dyn_img, 2, &config, &NoopFaceDetector);
+
+    assert!(
+        !assess.signals.contains(&MemeSignal::CaptionBarAnatomy),
+        "bright white sky with trees must NOT trigger CaptionBarAnatomy ({:?})",
+        assess.signals
+    );
+    assert_eq!(
+        assess.recommended_disposition,
+        Disposition::Keep,
+        "WhatsApp outdoor bright-sky photo must stay Keep even with repeated forward (score={}, signals={:?})",
+        assess.meme_score.get(),
+        assess.signals
+    );
+}
+
+#[test]
+fn step4_whatsapp_night_indoor_dark_top_stays_keep() {
+    let config = ChaffConfig {
+        meme_threshold: ConfidenceScore::new(45),
+        meme_score_threshold: ConfidenceScore::new(45),
+        ..ChaffConfig::default()
+    };
+    let rgb = synth_whatsapp_night_indoor_dark_top(800, 1000);
+    let (mut item, dyn_img) =
+        make_media_item("WhatsApp Images/IMG-20261231-WA0102.jpg", &rgb, None);
+    let assess = evaluate_meme(&mut item, &dyn_img, 2, &config, &NoopFaceDetector);
+
+    assert!(
+        !assess.signals.contains(&MemeSignal::CaptionBarAnatomy),
+        "night indoor dark ceiling with single lamp must NOT trigger CaptionBarAnatomy ({:?})",
+        assess.signals
+    );
+    assert_eq!(
+        assess.recommended_disposition,
+        Disposition::Keep,
+        "WhatsApp night indoor dark-top photo must stay Keep (score={}, signals={:?})",
+        assess.meme_score.get(),
+        assess.signals
+    );
+}
+
+#[test]
+fn step4_instagram_4x5_portrait_stays_keep() {
+    let config = ChaffConfig {
+        meme_threshold: ConfidenceScore::new(50),
+        meme_score_threshold: ConfidenceScore::new(50),
+        ..ChaffConfig::default()
+    };
+    let rgb = synth_instagram_4x5_portrait(800, 1000);
+    let (mut item, dyn_img) = make_media_item("Downloads/insta_portrait_4x5.jpg", &rgb, None);
+    let assess = evaluate_meme(&mut item, &dyn_img, 2, &config, &NoopFaceDetector);
+
+    assert!(
+        !assess
+            .signals
+            .contains(&MemeSignal::SyntheticPaletteOrMemeAspect),
+        "4:5 natural portrait must NOT trigger SyntheticPaletteOrMemeAspect ({:?})",
+        assess.signals
+    );
+    assert_eq!(
+        assess.recommended_disposition,
+        Disposition::Keep,
+        "4:5 Instagram portrait must stay Keep (score={}, signals={:?})",
+        assess.meme_score.get(),
+        assess.signals
+    );
+}
+
+#[test]
+fn step4_camera_original_white_wall_stays_keep() {
+    let config = ChaffConfig::default();
+    let rgb = synth_camera_white_wall(1080, 1350);
+    let (mut item, dyn_img) =
+        make_media_item("DCIM/Camera/IMG_20261231_WHITE_WALL.jpg", &rgb, Some(optical_exif()));
+    let assess = evaluate_meme(&mut item, &dyn_img, 3, &config, &NoopFaceDetector);
+
+    assert_eq!(
+        assess.recommended_disposition,
+        Disposition::Keep,
+        "Camera original with white wall must stay Keep (score={}, signals={:?})",
+        assess.meme_score.get(),
+        assess.signals
+    );
+
+    // Even if a Camera photo gets a low user threshold and has ONLY a caption bar (no synthetic graphic structure),
+    // the Camera/optical-EXIF hard guard keeps it safe.
+    let aggressive_cfg = ChaffConfig {
+        meme_threshold: ConfidenceScore::new(30),
+        meme_score_threshold: ConfidenceScore::new(30),
+        ..ChaffConfig::default()
+    };
+    let mut cam_bar = synth_natural_vacation_photo(800, 1000);
+    let bar_h = 180u32;
+    for y in 0..bar_h {
+        for x in 0..800 {
+            let stroke = y > bar_h / 4 && y < (bar_h * 3) / 4 && x > 80 && x < 720 && (x % 14) < 6;
+            cam_bar.put_pixel(x, y, if stroke { Rgb([0, 0, 0]) } else { Rgb([255, 255, 255]) });
+        }
+    }
+    let (mut cam_bar_item, cam_bar_dyn) =
+        make_media_item("DCIM/Camera/IMG_20261231_CAM_CAP.jpg", &cam_bar, Some(optical_exif()));
+    let cam_bar_assess =
+        evaluate_meme(&mut cam_bar_item, &cam_bar_dyn, 2, &aggressive_cfg, &NoopFaceDetector);
+    assert_eq!(
+        cam_bar_assess.recommended_disposition,
+        Disposition::Keep,
+        "Camera original with optical EXIF must require full visual meme proof (score={}, signals={:?})",
+        cam_bar_assess.meme_score.get(),
+        cam_bar_assess.signals
+    );
+}
+
+#[test]
+fn step4_real_white_bar_captioned_meme_is_still_flagged() {
+    let config = ChaffConfig::default();
+    let rgb = synth_captioned_meme(800, 800);
+    let (mut item, dyn_img) =
+        make_media_item("WhatsApp Images/IMG-20261231-WA0999.jpg", &rgb, None);
+    let assess = evaluate_meme(&mut item, &dyn_img, 1, &config, &NoopFaceDetector);
+
+    assert!(assess.signals.contains(&MemeSignal::CaptionBarAnatomy));
+    assert!(assess.signals.contains(&MemeSignal::SyntheticPaletteOrMemeAspect));
+    assert_eq!(assess.recommended_disposition, Disposition::AutoTrash);
+    assert!(assess.meme_score >= config.effective_meme_threshold());
+}

@@ -1272,7 +1272,7 @@ fn step3_ingest_chunk_to_cache_batches_disk_flushes_until_flush_true() {
     assert_eq!(disk_json["schema_version"], 3);
     assert_eq!(disk_json["entries"].as_array().unwrap().len(), 2);
 
-    // 3. Finalize sees both cached entries
+    // 3. Finalize sees both cached entries and surfaces plain-language meme signal tags
     let fin: FfiResponse<ScanResponseDto> = serde_json::from_str(&finalize_from_cache_json(
         &cache_path_str,
         &serde_json::to_string(&vec![e1, e2]).unwrap(),
@@ -1280,7 +1280,23 @@ fn step3_ingest_chunk_to_cache_batches_disk_flushes_until_flush_true() {
     ))
     .unwrap();
     assert!(fin.ok);
-    assert_eq!(fin.data.unwrap().report.scanned_files, 2);
+    let data = fin.data.unwrap();
+    assert_eq!(data.report.scanned_files, 2);
+    let meme_act = data
+        .actions
+        .iter()
+        .find(|a| a.clutter_kind == ClutterKind::Meme)
+        .expect("expected flagged meme action");
+    assert!(
+        meme_act.signals.iter().any(|s| s == "Caption bar with text"),
+        "expected plain-language caption bar tag, got {:?}",
+        meme_act.signals
+    );
+    assert!(
+        meme_act.signals.iter().any(|s| s == "WhatsApp / Downloads"),
+        "expected plain-language origin tag, got {:?}",
+        meme_act.signals
+    );
 
     // 4. Empty entries with flush_to_disk = true (cancel checkpoint) succeeds cleanly
     let cancel_flush: FfiResponse<IngestChunkToCacheData> = serde_json::from_str(
