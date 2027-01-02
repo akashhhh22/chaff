@@ -614,13 +614,37 @@ fn blur_3x3_uniformly_out_of_focus_camera_photo_is_flagged() {
         None,
     );
     let stats = compute_luma_stats(&dyn_img, config.preview_max_edge).unwrap();
-    assert!(stats.luma_std_dev >= 18.0, "std_dev={}", stats.luma_std_dev);
-    assert!(stats.best_tile_sharpness < 40.0, "best_tile={}", stats.best_tile_sharpness);
-    assert!(stats.global_sharpness < 22.0, "global={}", stats.global_sharpness);
-    assert!(stats.p95_sobel_gradient < 32.0, "p95_sobel={}", stats.p95_sobel_gradient);
+    assert!(stats.luma_std_dev >= 22.0, "std_dev={}", stats.luma_std_dev);
+    assert!(stats.best_tile_sharpness < 18.0, "best_tile={}", stats.best_tile_sharpness);
+    assert!(stats.global_sharpness < 12.0, "global={}", stats.global_sharpness);
+    assert!(stats.p95_sobel_gradient < 20.0, "p95_sobel={}", stats.p95_sobel_gradient);
 
     let verdict = classify_quality_defect(&item, &stats, &config);
     assert_eq!(verdict.map(|(k, _)| k), Some(ClutterKind::Blurry));
+
+    // Non-Camera album with identical soft stats + optical EXIF MUST NEVER be flagged Blurry!
+    let wa_exif = CameraExif {
+        make: Some("Samsung".to_owned()),
+        model: Some("SM-A556E".to_owned()),
+        captured_at_unix_secs: Some(1_800_020_020),
+        exposure_time_num_den: Some((1, 30)),
+        f_number_tenths: Some(18),
+        iso: Some(800),
+        flash_fired: Some(false),
+        orientation: Some(1),
+    };
+    let wa_item = build_item_from_encoded(
+        "WhatsApp Images/soft_memory.jpg",
+        &jpeg,
+        &dyn_img,
+        1_800_020_020,
+        Some(wa_exif),
+    );
+    assert_eq!(
+        classify_quality_defect(&wa_item, &stats, &config),
+        None,
+        "non-Camera album must NEVER be flagged Blurry even with optical EXIF"
+    );
 }
 
 /// REQ-SHOT-001: Screenshot without optical EXIF is identified while real camera photo with EXIF is not.

@@ -12,8 +12,7 @@ use crate::hash::{
     grid_3x3_sharpness_and_p95_sobel, laplacian_sharpness_variance,
 };
 use crate::model::{
-    ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
-    MediaItem,
+    ActionPlan, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId, MediaItem,
 };
 
 /// Downscaled grayscale luminance & sharpness statistics (`REQ-BLUR-001..003`).
@@ -141,13 +140,8 @@ pub fn classify_quality_defect(
         return Some((ClutterKind::Overexposed, ConfidenceScore::clamped(score)));
     }
 
-    // 3. REQ-BLUR-003: 3x3 max-tile blurry camera shot detection (zero false positives on bokeh/sky/walls)
-    let is_camera_capture = item.origin == FolderOrigin::Camera
-        || item
-            .exif
-            .as_ref()
-            .is_some_and(CameraExif::has_optical_signature);
-    if !is_camera_capture {
+    // 3. REQ-BLUR-003: Ultra-strict shaky-camera-only blurry detection (`FolderOrigin::Camera` ONLY)
+    if item.origin != FolderOrigin::Camera {
         return None;
     }
 

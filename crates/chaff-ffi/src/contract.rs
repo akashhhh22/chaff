@@ -233,6 +233,30 @@ pub struct BurstGroupDto {
     pub frames: Vec<BurstFrameDto>,
 }
 
+/// Single image entry inside [`DuplicateGroupDto`] (kept Original or duplicate Copy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateFrameDto {
+    #[serde(with = "u64_decimal_str")]
+    pub media_id: u64,
+    pub path: String,
+    pub folder_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: u64,
+    pub content_uri: Option<String>,
+    pub dhash_distance: u32,
+    pub phash_distance: u32,
+}
+
+/// Side-by-side duplicate comparison group linking kept Original to its copies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateGroupDto {
+    pub group_id: String,
+    pub is_exact: bool,
+    pub winner: DuplicateFrameDto,
+    pub copies: Vec<DuplicateFrameDto>,
+}
+
 /// Output payload inside `FfiResponse<ScanGalleryData>` (`REQ-AND-002`, `REQ-AND-004`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanGalleryData {
@@ -247,6 +271,8 @@ pub struct ScanGalleryData {
     pub social_items: Vec<SocialItemDto>,
     #[serde(default)]
     pub burst_groups: Vec<BurstGroupDto>,
+    #[serde(default)]
+    pub duplicate_groups: Vec<DuplicateGroupDto>,
     pub report: ScanReport,
     pub warnings: Vec<ScanWarning>,
 }
@@ -868,6 +894,73 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
         })
         .collect();
 
+    let folder_label_for = |path: &Path| -> String {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "Gallery".to_owned(), str::to_owned)
+    };
+
+    let duplicate_groups: Vec<DuplicateGroupDto> = scan_res
+        .duplicate_groups
+        .iter()
+        .filter_map(|dup| {
+            let winner_item = items_by_id.get(&dup.winner_id)?;
+            let winner = DuplicateFrameDto {
+                media_id: winner_item.id.get(),
+                path: winner_item.path.to_string_lossy().into_owned(),
+                folder_label: folder_label_for(&winner_item.path),
+                width: winner_item.dimensions.0,
+                height: winner_item.dimensions.1,
+                byte_size: winner_item.byte_size,
+                content_uri: scan_res.content_uris.get(&winner_item.id).cloned(),
+                dhash_distance: 0,
+                phash_distance: 0,
+            };
+            let copies: Vec<DuplicateFrameDto> = dup
+                .copy_ids
+                .iter()
+                .filter_map(|cid| {
+                    let copy_item = items_by_id.get(cid)?;
+                    let (d_dist, p_dist) = if dup.is_exact {
+                        (0, 0)
+                    } else {
+                        (
+                            winner_item
+                                .perceptual_hash
+                                .dhash_distance(&copy_item.perceptual_hash),
+                            winner_item
+                                .perceptual_hash
+                                .phash_distance(&copy_item.perceptual_hash),
+                        )
+                    };
+                    Some(DuplicateFrameDto {
+                        media_id: copy_item.id.get(),
+                        path: copy_item.path.to_string_lossy().into_owned(),
+                        folder_label: folder_label_for(&copy_item.path),
+                        width: copy_item.dimensions.0,
+                        height: copy_item.dimensions.1,
+                        byte_size: copy_item.byte_size,
+                        content_uri: scan_res.content_uris.get(&copy_item.id).cloned(),
+                        dhash_distance: d_dist,
+                        phash_distance: p_dist,
+                    })
+                })
+                .collect();
+            if copies.is_empty() {
+                return None;
+            }
+            let prefix = if dup.is_exact { "exact" } else { "near" };
+            Some(DuplicateGroupDto {
+                group_id: format!("{prefix}-{}", dup.winner_id.get()),
+                is_exact: dup.is_exact,
+                winner,
+                copies,
+            })
+        })
+        .collect();
+
     ScanGalleryData {
         run_id: scan_res.plan.run_id().to_owned(),
         trash_uris,
@@ -876,6 +969,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
         items,
         social_items,
         burst_groups,
+        duplicate_groups,
         report: scan_res.report,
         warnings: scan_res.warnings,
     }

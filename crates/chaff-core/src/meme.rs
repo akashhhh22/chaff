@@ -318,22 +318,24 @@ fn count_multiband_text_strokes(gray: &GrayPreview) -> u8 {
     active_bands
 }
 
-/// Detects study notes, whiteboards, and document pages (`REQ-MEME-001` Gate 5):
-/// - Middle 60% has `>= 52%` light low-chroma paper pixels (`luma >= 165`, `max(r,g,b) - min(r,g,b) <= 30`)
-/// - AND periodic horizontal text/handwriting strokes across multiple middle rows.
+/// Detects study notes, indoor notebooks (including warm yellow tungsten lighting, dim shadows,
+/// ruled lines, and dark desk borders), and whiteboards (`REQ-MEME-001` Gate 5):
+/// - Middle 65% has `>= 45%` paper-like pixels (`luma >= 115`, chroma `max(r,g,b) - min(r,g,b) <= 58`)
+/// - AND horizontal handwriting/text strokes across `>= 3` vertical bands in the middle 65%.
 #[must_use]
 pub fn is_document_or_note_page(rgb: &RgbPreview, gray: &GrayPreview) -> bool {
     let w = rgb.width.min(gray.width) as usize;
     let h = rgb.height.min(gray.height) as usize;
-    if w < 16 || h < 16 {
+    if w < 16 || h < 18 {
         return false;
     }
 
-    let x0 = (w * 20) / 100;
-    let x1 = (w * 80) / 100;
-    let y0 = (h * 20) / 100;
-    let y1 = (h * 80) / 100;
-    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+    // Middle 65% region (margins: ~17.5% on each side).
+    let x0 = (w * 35) / 200;
+    let x1 = (w * 165) / 200;
+    let y0 = (h * 35) / 200;
+    let y1 = (h * 165) / 200;
+    if x1 <= x0 + 6 || y1 <= y0 + 9 {
         return false;
     }
 
@@ -354,7 +356,7 @@ pub fn is_document_or_note_page(rgb: &RgbPreview, gray: &GrayPreview) -> bool {
             let luma = gray.pixels[g_row + x];
             let max_c = r.max(g).max(b);
             let min_c = r.min(g).min(b);
-            if luma >= 165 && (max_c - min_c) <= 30 {
+            if luma >= 115 && (max_c - min_c) <= 58 {
                 paper_px += 1;
                 paper_luma_sum += f64::from(luma);
             }
@@ -364,39 +366,51 @@ pub fn is_document_or_note_page(rgb: &RgbPreview, gray: &GrayPreview) -> bool {
     if total_px == 0 || paper_px == 0 {
         return false;
     }
-    if (paper_px as f64) / (total_px as f64) < 0.52 {
+    if (paper_px as f64) / (total_px as f64) < 0.45 {
         return false;
     }
 
     let bg_mean = paper_luma_sum / (paper_px as f64);
-    let ink_thresh = (bg_mean - 40.0).max(0.0) as u8;
+    let ink_thresh = (bg_mean - 32.0).max(0.0) as u8;
     let mid_w = x1 - x0;
-    let mut text_rows = 0usize;
+    let mid_h = y1 - y0;
+    let mut active_bands = 0u8;
 
-    for y in y0..y1 {
-        let row = &gray.pixels[y * gray_stride..y * gray_stride + gray_stride];
-        let mut ink_px = 0usize;
-        let mut runs = 0usize;
-        let mut in_ink = false;
-        for &px in &row[x0..x1] {
-            if px <= ink_thresh {
-                ink_px += 1;
-                if !in_ink {
-                    runs += 1;
-                    in_ink = true;
+    for band in 0..3usize {
+        let by0 = y0 + (mid_h * band) / 3;
+        let by1 = if band == 2 {
+            y1
+        } else {
+            y0 + (mid_h * (band + 1)) / 3
+        };
+        let mut band_text_rows = 0usize;
+        for y in by0..by1 {
+            let row = &gray.pixels[y * gray_stride..y * gray_stride + gray_stride];
+            let mut ink_px = 0usize;
+            let mut runs = 0usize;
+            let mut in_ink = false;
+            for &px in &row[x0..x1] {
+                if px <= ink_thresh {
+                    ink_px += 1;
+                    if !in_ink {
+                        runs += 1;
+                        in_ink = true;
+                    }
+                } else {
+                    in_ink = false;
                 }
-            } else {
-                in_ink = false;
+            }
+            let ink_ratio = (ink_px as f64) / (mid_w as f64);
+            if runs >= 4 && (0.015..=0.50).contains(&ink_ratio) {
+                band_text_rows += 1;
             }
         }
-        let ink_ratio = (ink_px as f64) / (mid_w as f64);
-        if runs >= 5 && (0.02..=0.45).contains(&ink_ratio) {
-            text_rows += 1;
+        if band_text_rows >= 1 {
+            active_bands += 1;
         }
     }
 
-    let min_rows = (((y1 - y0) * 5) / 100).max(3);
-    text_rows >= min_rows
+    active_bands >= 3
 }
 
 fn is_graphic_poster_or_flyer(rgb: &RgbPreview, gray: &GrayPreview, is_doc: bool) -> bool {
@@ -813,7 +827,12 @@ pub(crate) fn evaluate_meme_from_preview(
         signals.push(MemeSignal::MessagingOrDownloadOrigin);
     }
 
-    let bar_pts = detect_caption_bar_points(&shared.gray);
+    let is_document_note = is_document_or_note_page(&shared.rgb, &shared.gray);
+    let bar_pts = if is_document_note {
+        0
+    } else {
+        detect_caption_bar_points(&shared.gray)
+    };
     if bar_pts > 0 {
         points += u16::from(bar_pts);
         signals.push(MemeSignal::CaptionBarAnatomy);
@@ -840,7 +859,6 @@ pub(crate) fn evaluate_meme_from_preview(
     }
 
     let meme_score = ConfidenceScore::clamped(points.min(100) as u8);
-    let is_document_note = is_document_or_note_page(&shared.rgb, &shared.gray);
 
     let (face_confidence, face_shield_triggered) = if config.face_shield_enabled {
         let conf = face_detector.face_confidence_from_preview(&shared.rgb, full_image);
@@ -903,11 +921,27 @@ pub fn evaluate_meme(
         signals.push(MemeSignal::MessagingOrDownloadOrigin);
     }
 
-    // Shared memory-bounded grayscale preview for Signal 3 & Signal 4
+    // Shared memory-bounded grayscale preview for Signal 3, Signal 4, and Gate 5 document protection
     let gray_preview = downscale_grayscale_max_edge(img, config.preview_max_edge).ok();
+    let (is_document_note, raw_is_poster) = match (
+        gray_preview.as_ref(),
+        downscale_rgb_max_edge(img, config.preview_max_edge),
+    ) {
+        (Some(g), Some((rw, rh, rpx))) => {
+            let rgb_prev = RgbPreview {
+                width: rw,
+                height: rh,
+                pixels: rpx,
+            };
+            let is_doc = is_document_or_note_page(&rgb_prev, g);
+            let is_poster = is_graphic_poster_or_flyer(&rgb_prev, g, is_doc);
+            (is_doc, is_poster)
+        }
+        _ => (false, false),
+    };
 
-    // Signal 3: Top/bottom caption-bar anatomy (+25..=+30)
-    if let Some(ref preview) = gray_preview {
+    // Signal 3: Top/bottom caption-bar anatomy (+25..=+30), suppressed on paper/document notes
+    if !is_document_note && let Some(ref preview) = gray_preview {
         let bar_pts = detect_caption_bar_points(preview);
         if bar_pts > 0 {
             points += u16::from(bar_pts);
@@ -929,24 +963,6 @@ pub fn evaluate_meme(
     }
 
     let meme_score = ConfidenceScore::clamped(points.min(100) as u8);
-
-    // Document/note & poster/flyer inspection on bounded preview
-    let (is_document_note, raw_is_poster) = match (
-        gray_preview.as_ref(),
-        downscale_rgb_max_edge(img, config.preview_max_edge),
-    ) {
-        (Some(g), Some((rw, rh, rpx))) => {
-            let rgb_prev = RgbPreview {
-                width: rw,
-                height: rh,
-                pixels: rpx,
-            };
-            let is_doc = is_document_or_note_page(&rgb_prev, g);
-            let is_poster = is_graphic_poster_or_flyer(&rgb_prev, g, is_doc);
-            (is_doc, is_poster)
-        }
-        _ => (false, false),
-    };
 
     // REQ-MEME-002: Face Shield safety contract
     let (face_confidence, face_shield_triggered) = if config.face_shield_enabled {

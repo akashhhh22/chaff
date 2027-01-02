@@ -192,6 +192,27 @@ data class ScanTimings(
             "ioExifMs=$ioExifMs decodeMs=$decodeMs resizeAndFeaturesMs=$resizeAndFeaturesMs"
 }
 
+data class DuplicateFrameCandidate(
+    val mediaId: String,
+    val path: String,
+    val folderLabel: String,
+    val width: Int,
+    val height: Int,
+    val byteSize: Long,
+    val contentUri: String,
+    val dhashDistance: Int,
+    val phashDistance: Int,
+) {
+    fun resolutionLabel(): String = if (width > 0 && height > 0) "${width}×${height}" else "—"
+}
+
+data class DuplicateGroupCandidate(
+    val groupId: String,
+    val isExact: Boolean,
+    val winner: DuplicateFrameCandidate,
+    val copies: List<DuplicateFrameCandidate>,
+)
+
 data class DashboardSummary(
     val runId: String,
     val scannedFiles: Int,
@@ -202,6 +223,7 @@ data class DashboardSummary(
     val byBucket: Map<SmartBucket, List<ActionCandidate>>,
     val socialItems: List<SocialCandidate> = emptyList(),
     val burstGroups: List<BurstGroupCandidate> = emptyList(),
+    val duplicateGroups: List<DuplicateGroupCandidate> = emptyList(),
     val skippedUnsupportedCount: Int = 0,
     val timings: ScanTimings? = null,
 ) {
@@ -217,6 +239,11 @@ data class DashboardSummary(
             } else {
                 byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
             }
+            SmartBucket.DUPLICATES -> if (duplicateGroups.isNotEmpty()) {
+                duplicateGroups.sumOf { group -> group.copies.sumOf { it.byteSize } }
+            } else {
+                byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
+            }
             else -> byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
         }
 
@@ -225,6 +252,11 @@ data class DashboardSummary(
             SmartBucket.SOCIAL -> socialItems.size
             SmartBucket.BURSTS -> if (burstGroups.isNotEmpty()) {
                 burstGroups.size
+            } else {
+                byBucket[bucket].orEmpty().size
+            }
+            SmartBucket.DUPLICATES -> if (duplicateGroups.isNotEmpty()) {
+                duplicateGroups.size
             } else {
                 byBucket[bucket].orEmpty().size
             }
@@ -528,6 +560,8 @@ object ChaffContract {
         val socialJson = data.optJSONArray("social_items") ?: JSONArray()
         val socialItems = parseSocialItemsArray(socialJson)
         val burstGroups = parseBurstGroupsArray(data.optJSONArray("burst_groups") ?: JSONArray())
+        val duplicateGroups =
+            parseDuplicateGroupsArray(data.optJSONArray("duplicate_groups") ?: JSONArray())
 
         DashboardSummary(
             runId = data.optString("run_id", ""),
@@ -539,7 +573,48 @@ object ChaffContract {
             byBucket = grouped,
             socialItems = socialItems,
             burstGroups = burstGroups,
+            duplicateGroups = duplicateGroups,
         )
+    }
+
+    private fun parseDuplicateFrame(obj: JSONObject?): DuplicateFrameCandidate? {
+        obj ?: return null
+        val uri = obj.optString("content_uri", "")
+        if (uri.isBlank()) return null
+        return DuplicateFrameCandidate(
+            mediaId = obj.optString("media_id", ""),
+            path = obj.optString("path", ""),
+            folderLabel = obj.optString("folder_label", "Gallery"),
+            width = obj.optInt("width", 0).coerceAtLeast(0),
+            height = obj.optInt("height", 0).coerceAtLeast(0),
+            byteSize = obj.optLong("byte_size", 0L).coerceAtLeast(0L),
+            contentUri = uri,
+            dhashDistance = obj.optInt("dhash_distance", 0).coerceAtLeast(0),
+            phashDistance = obj.optInt("phash_distance", 0).coerceAtLeast(0),
+        )
+    }
+
+    private fun parseDuplicateGroupsArray(arr: JSONArray): List<DuplicateGroupCandidate> {
+        val out = ArrayList<DuplicateGroupCandidate>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val winner = parseDuplicateFrame(obj.optJSONObject("winner")) ?: continue
+            val copiesJson = obj.optJSONArray("copies") ?: JSONArray()
+            val copies = ArrayList<DuplicateFrameCandidate>(copiesJson.length())
+            for (j in 0 until copiesJson.length()) {
+                parseDuplicateFrame(copiesJson.optJSONObject(j))?.let { copies.add(it) }
+            }
+            if (copies.isEmpty()) continue
+            out.add(
+                DuplicateGroupCandidate(
+                    groupId = obj.optString("group_id", "dup-$i"),
+                    isExact = obj.optBoolean("is_exact", true),
+                    winner = winner,
+                    copies = copies,
+                ),
+            )
+        }
+        return out
     }
 
     private fun parseBurstGroupsArray(arr: JSONArray): List<BurstGroupCandidate> {
@@ -759,6 +834,33 @@ object ChaffContract {
             )
         }
 
+        val dupsArr = JSONArray()
+        fun dupFrameToJson(f: DuplicateFrameCandidate): JSONObject =
+            JSONObject()
+                .put("media_id", f.mediaId)
+                .put("path", f.path)
+                .put("folder_label", f.folderLabel)
+                .put("width", f.width)
+                .put("height", f.height)
+                .put("byte_size", f.byteSize)
+                .put("content_uri", f.contentUri)
+                .put("dhash_distance", f.dhashDistance)
+                .put("phash_distance", f.phashDistance)
+
+        for (group in summary.duplicateGroups) {
+            val copiesArr = JSONArray()
+            for (c in group.copies) {
+                copiesArr.put(dupFrameToJson(c))
+            }
+            dupsArr.put(
+                JSONObject()
+                    .put("group_id", group.groupId)
+                    .put("is_exact", group.isExact)
+                    .put("winner", dupFrameToJson(group.winner))
+                    .put("copies", copiesArr),
+            )
+        }
+
         val out = JSONObject()
             .put("run_id", summary.runId)
             .put("scanned_files", summary.scannedFiles)
@@ -770,6 +872,7 @@ object ChaffContract {
             .put("by_bucket", bucketsObj)
             .put("social_items", socialArr)
             .put("burst_groups", burstsArr)
+            .put("duplicate_groups", dupsArr)
 
         summary.timings?.let { t ->
             out.put(
@@ -844,6 +947,8 @@ object ChaffContract {
 
         val socialItems = parseSocialItemsArray(root.optJSONArray("social_items") ?: JSONArray())
         val burstGroups = parseBurstGroupsArray(root.optJSONArray("burst_groups") ?: JSONArray())
+        val duplicateGroups =
+            parseDuplicateGroupsArray(root.optJSONArray("duplicate_groups") ?: JSONArray())
 
         return DashboardSummary(
             runId = root.optString("run_id", ""),
@@ -855,6 +960,7 @@ object ChaffContract {
             byBucket = grouped,
             socialItems = socialItems,
             burstGroups = burstGroups,
+            duplicateGroups = duplicateGroups,
             skippedUnsupportedCount = root.optInt("skipped_unsupported_count", 0).coerceAtLeast(0),
             timings = timings,
         )

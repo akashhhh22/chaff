@@ -1625,3 +1625,57 @@ fn fix_skipped_cache_v4_prevents_rescanning_unchanged_corrupt_files() {
     assert_eq!(dv3.cache_hits, 1, "valid v3 entry must migrate without re-decode");
     assert_eq!(dv3.missing.len(), 1, "corrupt entry retries once to enter v4 skipped list");
 }
+
+/// Regression: `ScanGalleryData` emits `duplicate_groups` pairing the kept Original with its
+/// exact/near copies including folder labels, dimensions, sizes, URIs, and hash distances.
+#[test]
+fn ffi_emits_duplicate_groups_with_winner_and_copies() {
+    let sandbox = FfiSandbox::new("dup_groups_ffi");
+    let now_secs = 1_801_000_000u64;
+    let bytes = encode_stored_png(320, 240, |x, y| {
+        [((x * 180) / 320) as u8, ((y * 160) / 240) as u8, 128u8]
+    });
+    let orig = sandbox.write_with_mtime("DCIM/Camera/PXL_ORIG.png", &bytes, now_secs - 500);
+    let copy = sandbox.write_with_mtime("WhatsApp Images/IMG-DUP.png", &bytes, now_secs - 100);
+
+    let req = ScanRequest {
+        entries: vec![
+            AndroidMediaEntry {
+                path: orig.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/9101".to_owned(),
+                size_bytes: Some(bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 500),
+                date_taken_epoch_secs: None,
+                needs_exact_hash: Some(true),
+            },
+            AndroidMediaEntry {
+                path: copy.to_string_lossy().into_owned(),
+                content_uri: "content://media/external/images/media/9102".to_owned(),
+                size_bytes: Some(bytes.len() as u64),
+                modified_epoch_secs: Some(now_secs - 100),
+                date_taken_epoch_secs: None,
+                needs_exact_hash: Some(true),
+            },
+        ],
+        now_epoch_secs: Some(now_secs),
+        ..ScanRequest::default()
+    };
+
+    let raw = scan_gallery_json(&serde_json::to_string(&req).unwrap());
+    let resp: FfiResponse<ScanResponseDto> = serde_json::from_str(&raw).unwrap();
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let data = resp.data.unwrap();
+
+    assert_eq!(data.duplicate_groups.len(), 1);
+    let grp = &data.duplicate_groups[0];
+    assert!(grp.is_exact);
+    assert_eq!(grp.winner.content_uri.as_deref(), Some("content://media/external/images/media/9101"));
+    assert_eq!(grp.winner.folder_label, "Camera");
+    assert_eq!(grp.winner.width, 320);
+    assert_eq!(grp.winner.height, 240);
+    assert_eq!(grp.copies.len(), 1);
+    assert_eq!(grp.copies[0].content_uri.as_deref(), Some("content://media/external/images/media/9102"));
+    assert_eq!(grp.copies[0].folder_label, "WhatsApp Images");
+    assert_eq!(grp.copies[0].dhash_distance, 0);
+    assert_eq!(grp.copies[0].phash_distance, 0);
+}

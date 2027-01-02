@@ -890,3 +890,88 @@ fn warm_orange_college_poster_not_face_shielded_while_real_portrait_is_protected
     assert!(portrait_item.has_protection_lock(ProtectionLock::FaceShieldProtected));
     assert!(!portrait_assess.is_poster_or_flyer);
 }
+
+#[test]
+fn warm_indoor_yellow_notebook_notes_stay_keep() {
+    let config = ChaffConfig {
+        meme_threshold: ConfidenceScore::new(40),
+        meme_score_threshold: ConfidenceScore::new(40),
+        ..ChaffConfig::default()
+    };
+
+    // Warm yellow tungsten indoor lighting (luma ~165-185, chroma ~45-52) with slight left-to-right shadow gradient
+    let (w, h) = (800u32, 1000u32);
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        let shadow = ((f64::from(y) / f64::from(h)) * 28.0) as u8;
+        for x in 0..w {
+            let r = 212u8.saturating_sub(shadow);
+            let g = 192u8.saturating_sub(shadow);
+            let b = 158u8.saturating_sub(shadow); // chroma = 54 <= 58, luma ~175 >= 115
+            img.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    // Ruled lines + dark ink handwriting across top, middle, and bottom bands
+    for line_idx in 0..22u32 {
+        let base_y = 48 + line_idx * 42;
+        if base_y + 14 >= h {
+            break;
+        }
+        for x in (w / 10)..((w * 9) / 10) {
+            if !((x / 46).is_multiple_of(5)) && (x % 12) < 4 {
+                for dy in 0..9u32 {
+                    img.put_pixel(x, base_y + dy, Rgb([42, 36, 30]));
+                }
+            }
+        }
+    }
+
+    let (mut item, dyn_img) =
+        make_media_item("WhatsApp Images/IMG-20270102-WA0301.jpg", &img, None);
+    let assess = evaluate_meme(&mut item, &dyn_img, 2, &config, &NoopFaceDetector);
+    assert!(assess.is_document_note, "warm-lit indoor notebook must detect as note page");
+    assert!(!assess.signals.contains(&MemeSignal::CaptionBarAnatomy));
+    assert_eq!(assess.recommended_disposition, Disposition::Keep);
+}
+
+#[test]
+fn notebook_page_with_dark_desk_border_stays_keep() {
+    let config = ChaffConfig {
+        meme_threshold: ConfidenceScore::new(40),
+        meme_score_threshold: ConfidenceScore::new(40),
+        ..ChaffConfig::default()
+    };
+
+    // Dark brown wooden desk surrounding a dimmer off-white notebook page occupying ~70% width/height
+    let (w, h) = (800u32, 1000u32);
+    let mut img = RgbImage::from_pixel(w, h, Rgb([36, 26, 18]));
+    let px0 = (w * 14) / 100;
+    let px1 = (w * 86) / 100;
+    let py0 = (h * 12) / 100;
+    let py1 = (h * 88) / 100;
+    for y in py0..py1 {
+        for x in px0..px1 {
+            img.put_pixel(x, y, Rgb([178, 170, 148])); // dim indoor paper (luma ~168, chroma 30)
+        }
+    }
+    for line_idx in 0..16u32 {
+        let base_y = py0 + 36 + line_idx * 42;
+        if base_y + 12 >= py1 {
+            break;
+        }
+        for x in (px0 + 32)..(px1 - 32) {
+            if !((x / 44).is_multiple_of(4)) && (x % 13) < 4 {
+                for dy in 0..8u32 {
+                    img.put_pixel(x, base_y + dy, Rgb([45, 42, 38]));
+                }
+            }
+        }
+    }
+
+    let (mut item, dyn_img) =
+        make_media_item("WhatsApp Images/IMG-20270102-WA0302.jpg", &img, None);
+    let assess = evaluate_meme(&mut item, &dyn_img, 2, &config, &NoopFaceDetector);
+    assert!(assess.is_document_note, "notebook with dark desk border must detect as note page");
+    assert!(!assess.signals.contains(&MemeSignal::CaptionBarAnatomy));
+    assert_eq!(assess.recommended_disposition, Disposition::Keep);
+}

@@ -120,6 +120,14 @@ pub struct ScanReport {
     pub warnings_count: usize,
 }
 
+/// Paired exact or near-duplicate comparison group linking kept winner to duplicate copies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateGroup {
+    pub is_exact: bool,
+    pub winner_id: MediaId,
+    pub copy_ids: Vec<MediaId>,
+}
+
 /// Complete output of Phase 1 streaming gallery scan and multi-stage planning (`REQ-ARCH-003`, `REQ-AND-004`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -129,6 +137,8 @@ pub struct ScanResult {
     pub social_classifications: BTreeMap<MediaId, SocialClassification>,
     #[serde(default)]
     pub burst_groups: Vec<BurstCluster>,
+    #[serde(default)]
+    pub duplicate_groups: Vec<DuplicateGroup>,
     pub content_uris: BTreeMap<MediaId, String>,
     pub report: ScanReport,
     pub plan: ActionPlan,
@@ -842,6 +852,38 @@ pub fn finalize_ingested_records(
         }
     }
 
+    let mut duplicate_groups = Vec::with_capacity(exact_clusters.len() + near_clusters.len());
+    for c in &exact_clusters {
+        let copy_ids: Vec<MediaId> = c
+            .duplicate_ids
+            .iter()
+            .chain(c.protected_retained_ids.iter())
+            .copied()
+            .collect();
+        if !copy_ids.is_empty() {
+            duplicate_groups.push(DuplicateGroup {
+                is_exact: true,
+                winner_id: c.winner_id,
+                copy_ids,
+            });
+        }
+    }
+    for c in &near_clusters {
+        let copy_ids: Vec<MediaId> = c
+            .duplicate_ids
+            .iter()
+            .chain(c.protected_retained_ids.iter())
+            .copied()
+            .collect();
+        if !copy_ids.is_empty() {
+            duplicate_groups.push(DuplicateGroup {
+                is_exact: false,
+                winner_id: c.winner_id,
+                copy_ids,
+            });
+        }
+    }
+
     let mut report = build_scan_report(&items, &plan, warnings.len());
     report.social_items = social_classifications.len();
 
@@ -850,6 +892,7 @@ pub fn finalize_ingested_records(
         meme_assessments: meme_by_id,
         social_classifications,
         burst_groups: burst_clusters,
+        duplicate_groups,
         content_uris,
         report,
         plan,

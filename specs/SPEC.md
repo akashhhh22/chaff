@@ -158,19 +158,20 @@ Flag severe flash blowout / sensor saturation as `ActionKind::TrashDefect(Defect
 - Clipped highlight pixel fraction (`luma >= 248`) is `>= 0.80` (80% of frame), AND
 - Structural Laplacian edge variance is below `min_blown_edge_variance` (confirming washed-out detail loss rather than a high-contrast line-art diagram or document scan).
 
-### `REQ-BLUR-003` — 3×3 Max-Tile Blurry Camera Shot Detection
-Designed for zero false positives on bokeh portraits, rule-of-thirds subjects, and naturally smooth scenes (blue skies, fog, blank walls):
-1. Split the normalized `256px` max-edge grayscale preview into a **3×3 grid (9 tiles)** and compute:
+### `REQ-BLUR-003` — Ultra-Strict Shaky-Camera-Only Blurry Detection
+Designed for zero false positives on bokeh portraits, rule-of-thirds subjects, non-Camera albums, and naturally smooth scenes (blue skies, fog, blank walls):
+1. **Camera-Folder-Only Scope**: `ClutterKind::Blurry` applies **strictly** to `item.origin == FolderOrigin::Camera` (never non-Camera albums even if optical EXIF is present).
+2. Split the normalized `256px` max-edge grayscale preview into a **3×3 grid (9 tiles)** and compute:
    - `best_tile_sharpness`: maximum 3×3 discrete Laplacian variance across all 9 tiles;
    - `global_sharpness`: full-frame 3×3 discrete Laplacian variance;
    - `p95_sobel_gradient`: 95th-percentile normalized 3×3 Sobel gradient magnitude across interior pixels.
-2. **In-focus keeper guard**: if ANY tile is crisp (`best_tile_sharpness >= 55.0` OR `p95_sobel_gradient >= 42.0`), KEEP the photo.
-3. **Smooth-scene guard**: if `luma_std_dev < 18.0` (e.g., clear blue sky, fog, minimalist wall), KEEP the photo.
-4. Flag `ClutterKind::Blurry` on camera captures (`FolderOrigin::Camera` or optical `CameraExif`) ONLY when ALL four conditions hold:
-   - `best_tile_sharpness < 40.0`, AND
-   - `global_sharpness < 22.0`, AND
-   - `p95_sobel_gradient < 32.0`, AND
-   - `luma_std_dev >= 18.0`.
+3. **In-focus keeper guard**: if ANY tile is crisp (`best_tile_sharpness >= 35.0` OR `p95_sobel_gradient >= 28.0`), KEEP the photo.
+4. **Smooth-scene guard**: if `luma_std_dev < 22.0` (e.g., clear blue sky, fog, minimalist wall), KEEP the photo.
+5. Flag `ClutterKind::Blurry` ONLY when ALL four conditions hold on a `FolderOrigin::Camera` frame:
+   - `best_tile_sharpness < 18.0`, AND
+   - `global_sharpness < 12.0`, AND
+   - `p95_sobel_gradient < 20.0`, AND
+   - `luma_std_dev >= 22.0`.
 
 ### `REQ-SHOT-001` — Screenshot Identification
 Classify an item as a screenshot (`is_screenshot == true`) when:
@@ -203,7 +204,7 @@ Total score is clamped to `0..=100` via `ConfidenceScore::clamped`. Classificati
 - **Gate 2 (No Metadata-Only Trigger)**: Metadata/origin signals (`MissingOpticalExif`, `MessagingOrDownloadOrigin`, `RepeatedForwardBoost`) MUST NEVER classify an image as a meme without at least one strong visual meme signal (`CaptionBarAnatomy` or `SyntheticPaletteOrMemeAspect`).
 - **Gate 3 (Camera / Optical EXIF Hard Guard)**: Items with `FolderOrigin::Camera` OR optical `CameraExif::has_optical_signature()` are NEVER marked as memes unless strong visual meme proof exists (`CaptionBarAnatomy` AND `SyntheticPaletteOrMemeAspect`: explicit caption-bar boundary + high text-stroke density + non-natural graphic structure).
 - **Gate 4 (Protection Locks)**: Any `ProtectionLock` (`FaceShieldProtected`, `UserPinned`, `CameraOriginalProtected`, `BurstWinner`) unconditionally overrides meme classification to `Keep`.
-- **Gate 5 (Document / College Notes Protection)**: If `is_document_or_note_page` detects a uniform light paper/whiteboard background in the **middle 60%** of the frame (`>= 52%` low-chroma pixels with `luma >= 165` and `max(r,g,b) - min(r,g,b) <= 30`) AND periodic horizontal text/handwriting strokes across multiple middle rows, the image is **NEVER** classified as a Meme (`Disposition::Keep`).
+- **Gate 5 (Document / Indoor College Notes Protection)**: If `is_document_or_note_page` detects a paper/whiteboard background in the **middle 65%** of the frame (`>= 45%` pixels with `luma >= 115` and chroma `max(r,g,b) - min(r,g,b) <= 58`, covering warm yellow indoor lighting, dim desk shadows, and dark desk borders) AND multi-row horizontal text/handwriting strokes across `>= 3` vertical bands in the middle, the image is **NEVER** classified as a Meme (`Disposition::Keep`) and suppresses `CaptionBarAnatomy`.
 
 ### `REQ-MEME-002` — Pluggable `FaceDetector` Trait & `FaceShieldProtected` Lock
 To guarantee real family/friend photos received over WhatsApp or Telegram (which strip EXIF) are **NEVER** mistaken for memes and auto-deleted:

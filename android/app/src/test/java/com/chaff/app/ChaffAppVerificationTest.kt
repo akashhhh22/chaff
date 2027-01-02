@@ -1066,4 +1066,91 @@ class ChaffAppVerificationTest {
         assertEquals(SocialSubGroupFilter.POSTER_OR_FLYER, poster)
         assertEquals("Posters & Flyers", poster.displayName)
     }
+
+    @Test
+    fun fix_duplicate_groups_parse_and_persist_roundtrip() {
+        val sampleResponse = """
+            {
+              "ok": true,
+              "data": {
+                "run_id": "dup-compare-1",
+                "trash_uris": [],
+                "diet_paths": [],
+                "actions": [],
+                "items": [],
+                "social_items": [],
+                "burst_groups": [],
+                "duplicate_groups": [
+                  {
+                    "group_id": "exact-9001",
+                    "is_exact": true,
+                    "winner": {
+                      "media_id": "9001",
+                      "path": "/storage/emulated/0/DCIM/Camera/PXL_1.jpg",
+                      "folder_label": "Camera",
+                      "width": 4000,
+                      "height": 3000,
+                      "byte_size": 3200000,
+                      "content_uri": "content://media/external/images/media/9001",
+                      "dhash_distance": 0,
+                      "phash_distance": 0
+                    },
+                    "copies": [
+                      {
+                        "media_id": "9002",
+                        "path": "/storage/emulated/0/WhatsApp Images/IMG-WA1.jpg",
+                        "folder_label": "WhatsApp Images",
+                        "width": 4000,
+                        "height": 3000,
+                        "byte_size": 3200000,
+                        "content_uri": "content://media/external/images/media/9002",
+                        "dhash_distance": 0,
+                        "phash_distance": 0
+                      }
+                    ]
+                  }
+                ],
+                "report": {
+                  "scanned_files": 2,
+                  "protected_items": 1,
+                  "face_shielded_items": 0,
+                  "exact_duplicates": 1,
+                  "near_duplicates": 0,
+                  "burst_rejects": 0,
+                  "memes": 0,
+                  "pocket_dark": 0,
+                  "overexposed": 0,
+                  "blurry": 0,
+                  "expired_screenshots": 0,
+                  "ghost_diet_candidates": 0,
+                  "social_items": 0,
+                  "total_planned_actions": 1,
+                  "total_reclaimable_bytes": 3200000,
+                  "warnings_count": 0
+                },
+                "warnings": []
+              }
+            }
+        """.trimIndent()
+
+        val parsed = ChaffContract.parseScanResponseJson(sampleResponse).getOrThrow()
+        assertEquals(1, parsed.duplicateGroups.size)
+        assertEquals(1, parsed.bucketCount(SmartBucket.DUPLICATES))
+        assertEquals(3_200_000L, parsed.bucketBytes(SmartBucket.DUPLICATES))
+        val grp = parsed.duplicateGroups.single()
+        assertTrue(grp.isExact)
+        assertEquals("Camera", grp.winner.folderLabel)
+        assertEquals("4000×3000", grp.winner.resolutionLabel())
+        assertEquals("WhatsApp Images", grp.copies.single().folderLabel)
+
+        val tempDir = Files.createTempDirectory("chaff_dup_groups").toFile()
+        try {
+            val store = LastScanStore(File(tempDir, "chaff_last_scan.json"))
+            store.save(parsed)
+            val reloaded = store.load()
+            assertEquals(parsed.duplicateGroups, reloaded?.duplicateGroups)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

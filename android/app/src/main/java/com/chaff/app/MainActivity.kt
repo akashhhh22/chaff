@@ -77,6 +77,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -86,6 +87,8 @@ import com.chaff.app.model.BurstFrameCandidate
 import com.chaff.app.model.BurstGroupCandidate
 import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
+import com.chaff.app.model.DuplicateFrameCandidate
+import com.chaff.app.model.DuplicateGroupCandidate
 import com.chaff.app.model.ScanOptions
 import com.chaff.app.model.ScanProgressState
 import com.chaff.app.model.ScreenshotTtlOption
@@ -281,11 +284,20 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                         group.copy(frames = remaining)
                     }
                 }
+                val updatedDups = prev.duplicateGroups.mapNotNull { group ->
+                    val remainingCopies = group.copies.filterNot { it.contentUri in movedUris }
+                    if (remainingCopies.isEmpty()) {
+                        null
+                    } else {
+                        group.copy(copies = remainingCopies)
+                    }
+                }
                 prev.copy(
                     totalReclaimableBytes = (prev.totalReclaimableBytes - removedPlanBytes).coerceAtLeast(0L),
                     byBucket = updatedMap,
                     socialItems = updatedSocial,
                     burstGroups = updatedBursts,
+                    duplicateGroups = updatedDups,
                 )
             }
             val reclaimed = moved.sumOf { it.second }
@@ -427,7 +439,42 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     }
 
     val currentBucket = activeBucket
-    if (currentBucket == SmartBucket.BURSTS && summary?.burstGroups?.isNotEmpty() == true) {
+    if (currentBucket == SmartBucket.DUPLICATES && summary?.duplicateGroups?.isNotEmpty() == true) {
+        val dupGroups = summary?.duplicateGroups.orEmpty()
+        DuplicatesReviewSheet(
+            groups = dupGroups,
+            selectedUris = selectedUris,
+            isApplying = isApplyingAction,
+            repository = repository,
+            onToggleCopyUri = { uri ->
+                selectedUris = if (uri in selectedUris) selectedUris - uri else selectedUris + uri
+            },
+            onDismiss = {
+                if (!isApplyingAction) {
+                    activeBucket = null
+                }
+            },
+            onConfirmTrash = { chosen ->
+                if (chosen.isEmpty()) return@DuplicatesReviewSheet
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            "Android 11+ (API 30) is required for MediaStore batch Trash requests.",
+                        )
+                    }
+                    return@DuplicatesReviewSheet
+                }
+                val uris = chosen.map { Uri.parse(it.contentUri) }
+                isApplyingAction = true
+                pendingTrashUris = chosen.map { it.contentUri to it.byteSize }
+                val pendingIntent =
+                    MediaStore.createTrashRequest(context.contentResolver, uris, true)
+                trashIntentLauncher.launch(
+                    IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
+                )
+            },
+        )
+    } else if (currentBucket == SmartBucket.BURSTS && summary?.burstGroups?.isNotEmpty() == true) {
         val bursts = summary?.burstGroups.orEmpty()
         BurstsReviewSheet(
             burstGroups = bursts,
@@ -1235,6 +1282,406 @@ private fun SmartBucketRow(
                     text = if (count == 1) "1 item" else "$count items",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DuplicatesReviewSheet(
+    groups: List<DuplicateGroupCandidate>,
+    selectedUris: Set<String>,
+    isApplying: Boolean,
+    repository: GalleryRepository,
+    onToggleCopyUri: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmTrash: (List<DuplicateFrameCandidate>) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var previewFrame by remember { mutableStateOf<Pair<String, DuplicateFrameCandidate>?>(null) }
+
+    val allCopies = remember(groups) { groups.flatMap { it.copies } }
+    val selectedCopies = remember(allCopies, selectedUris) {
+        allCopies.filter { it.contentUri in selectedUris }
+    }
+    val selectedBytes = remember(selectedCopies) { selectedCopies.sumOf { it.byteSize } }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column {
+                Text(
+                    text = "Duplicates",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "${groups.size} group${if (groups.size == 1) "" else "s"} · ${selectedCopies.size} selected · ${
+                        ChaffContract.formatBytes(selectedBytes)
+                    } (0 pre-selected by default)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(430.dp),
+            ) {
+                items(groups, key = { it.groupId }) { group ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(
+                                    color = if (group.isExact) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        text = if (group.isExact) "100% Exact Copy" else "Near-Exact Match",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (group.isExact) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (group.copies.size == 1) {
+                                        "1 duplicate copy"
+                                    } else {
+                                        "${group.copies.size} duplicate copies"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                // Left: Kept Original
+                                DuplicateCompareTile(
+                                    frame = group.winner,
+                                    isOriginal = true,
+                                    isSelected = false,
+                                    badgeText = "Original Kept",
+                                    repository = repository,
+                                    modifier = Modifier.weight(1f),
+                                    onTapPreview = { previewFrame = "Original Kept" to group.winner },
+                                    onToggleSelect = {},
+                                )
+
+                                // Right: Duplicate Copy(s)
+                                if (group.copies.size == 1) {
+                                    val copy = group.copies.single()
+                                    val matchLabel = if (group.isExact) {
+                                        "Exact Copy"
+                                    } else {
+                                        "d:${copy.dhashDistance} p:${copy.phashDistance}"
+                                    }
+                                    DuplicateCompareTile(
+                                        frame = copy,
+                                        isOriginal = false,
+                                        isSelected = copy.contentUri in selectedUris,
+                                        badgeText = matchLabel,
+                                        repository = repository,
+                                        modifier = Modifier.weight(1f),
+                                        onTapPreview = { previewFrame = "Duplicate Copy" to copy },
+                                        onToggleSelect = { onToggleCopyUri(copy.contentUri) },
+                                    )
+                                } else {
+                                    LazyRow(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(group.copies, key = { it.contentUri }) { copy ->
+                                            val matchLabel = if (group.isExact) {
+                                                "Exact Copy"
+                                            } else {
+                                                "d:${copy.dhashDistance} p:${copy.phashDistance}"
+                                            }
+                                            DuplicateCompareTile(
+                                                frame = copy,
+                                                isOriginal = false,
+                                                isSelected = copy.contentUri in selectedUris,
+                                                badgeText = matchLabel,
+                                                repository = repository,
+                                                modifier = Modifier.size(width = 148.dp, height = 216.dp),
+                                                onTapPreview = { previewFrame = "Duplicate Copy" to copy },
+                                                onToggleSelect = { onToggleCopyUri(copy.contentUri) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !isApplying,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(0.36f),
+                ) {
+                    Text("Cancel")
+                }
+
+                Button(
+                    onClick = { onConfirmTrash(selectedCopies) },
+                    enabled = selectedCopies.isNotEmpty() && !isApplying,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(0.64f),
+                ) {
+                    Text(
+                        text = "Move Selected to 30-Day Trash",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    previewFrame?.let { (roleLabel, frame) ->
+        DuplicateLargePreviewDialog(
+            roleLabel = roleLabel,
+            frame = frame,
+            repository = repository,
+            onDismiss = { previewFrame = null },
+        )
+    }
+}
+
+@Composable
+private fun DuplicateCompareTile(
+    frame: DuplicateFrameCandidate,
+    isOriginal: Boolean,
+    isSelected: Boolean,
+    badgeText: String,
+    repository: GalleryRepository,
+    modifier: Modifier = Modifier,
+    onTapPreview: () -> Unit,
+    onToggleSelect: () -> Unit,
+) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, frame.contentUri) {
+        value = repository.loadThumbnail(frame.contentUri, edgePx = 384)
+    }
+
+    val shape = RoundedCornerShape(10.dp)
+    val borderColor = when {
+        isOriginal -> Color(0xFF2E7D32)
+        isSelected -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.outline
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(
+                    width = if (isOriginal || isSelected) 2.5.dp else 1.dp,
+                    color = borderColor,
+                    shape = shape,
+                )
+                .clickable(onClick = onTapPreview),
+        ) {
+            val loaded = bitmap
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded.asImageBitmap(),
+                    contentDescription = frame.folderLabel,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = ChaffIcons.DuplicatesStack,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+
+            if (!isOriginal) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (isSelected) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                Color.Black.copy(alpha = 0.50f)
+                            },
+                        )
+                        .clickable(onClick = onToggleSelect),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = ChaffIcons.Check,
+                            contentDescription = "Selected for trash",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = if (isOriginal) Color(0xFF2E7D32) else Color.Black.copy(alpha = 0.68f),
+                shape = RoundedCornerShape(topEnd = 8.dp),
+                modifier = Modifier.align(Alignment.BottomStart),
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        Text(
+            text = frame.folderLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "${frame.resolutionLabel()} · ${ChaffContract.formatBytes(frame.byteSize)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun DuplicateLargePreviewDialog(
+    roleLabel: String,
+    frame: DuplicateFrameCandidate,
+    repository: GalleryRepository,
+    onDismiss: () -> Unit,
+) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, frame.contentUri) {
+        value = repository.loadThumbnail(frame.contentUri, edgePx = 1024)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = roleLabel,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    TextButton(onClick = onDismiss) {
+                        Text("Close")
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val loaded = bitmap
+                    if (loaded != null) {
+                        Image(
+                            bitmap = loaded.asImageBitmap(),
+                            contentDescription = frame.path,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = ChaffIcons.DuplicatesStack,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = "${frame.folderLabel} · ${frame.resolutionLabel()} · ${
+                        ChaffContract.formatBytes(frame.byteSize)
+                    }",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = frame.path,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
