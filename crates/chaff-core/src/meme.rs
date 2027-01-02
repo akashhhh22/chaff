@@ -155,10 +155,7 @@ fn score_face_skin_oval(w: u32, h: u32, rgb: &[u8]) -> ConfidenceScore {
         let palette_dom = is_palette_dominant_9bit(w, h, rgb, 0.60);
         let text_bands = count_multiband_text_strokes(&gray_preview);
         let neon_orange_share = f64::from(center_neon_orange) / f64::from(center_skin.max(1));
-        if (palette_dom && text_bands >= 2)
-            || (palette_dom && neon_orange_share >= 0.45)
-            || text_bands >= 3
-        {
+        if palette_dom && (text_bands >= 2 || neon_orange_share >= 0.45) {
             return ConfidenceScore::clamped(30);
         }
 

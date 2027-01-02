@@ -70,6 +70,13 @@ flowchart LR
      - `items: Vec<ScannedItemSummary>` (full gallery transparency including shielded family portraits),
      - `report: ScanReport` and `warnings: Vec<ScanWarning>`.
 
+#### Review and write safety
+
+- Duplicate frames include a required `protection_locks` array. Keep protected copies visible for comparison, disable selection and exclude them when constructing a Trash request.
+- A newly published scan generation clears selections and winner overrides. At confirmation, reject stale generations, protected burst frames and the effective winner, including any user override.
+- Native actions and persisted candidates carry `protection_locks`, `expected_size_bytes` and `expected_modified_epoch_secs` (whole Unix seconds). Dashboard schema 2 invalidates older snapshots without these fields.
+- Ghost Diet requires structured `items` with the reviewed path, locks, size and modification time. Reject bare paths and missing safety fields. After Android write consent, verify the current generation and candidate. Rust skips locked targets and checks regular-file identity, size and mtime before processing and before atomic replacement.
+
 ### `REQ-AND-005` — Panic-Safe FFI Envelope (`FfiResponse<T>`)
 1. Unwinding a Rust panic across `extern "system"` into the Android ART/JVM runtime is Undefined Behavior.
 2. Every JNI entrypoint and contract boundary MUST execute inside `std::panic::catch_unwind(AssertUnwindSafe(|| ...))` and perform zero `.unwrap()`/`.expect()` on untrusted inputs (including null `JString` pointers, malformed UTF-8, invalid JSON, out-of-range thresholds, or unreadable media files).
@@ -96,6 +103,7 @@ flowchart LR
    - Partitioning any gallery into arbitrary chunks for `ingest_chunk_json` followed by `finalize_plan_json` MUST produce the exact same `ActionPlan` and `ScanGalleryData` as single-shot `scan_gallery_json`.
 4. **Rust-Owned Incremental On-Device Cache (`cache_path`, e.g., `filesDir/chaff_ingest_cache.v3.json`, `schema_version = 4` with clean `v3` fallback)**:
    - Rust (`crates/chaff-ffi`) owns reading, merging, pruning, and atomically checkpointing the incremental ingestion cache directly at `cache_path` passed by Kotlin. Kotlin MUST NOT load or pass multi-megabyte cached `IngestedRecord` JSON strings through `org.json.JSONObject`.
+   - Cache v4 stores `face_heuristic_version = 2`. Re-ingest older records with confidence 30 because the prior poster rule could cap patterned portraits at that score.
    - Records unchanged unreadable/unsupported files (`ScanWarning`) inside `skipped: Vec<SkippedCacheEntry>` (`path`, `size_bytes`, `modified_epoch_secs`, `reason`) so repeat scans treat them as cache hits instead of re-decoding them.
    - `nativeDiffCache(cachePath, entriesJson)` computes size-multiplicity `needs_exact_hash` flags and returns ONLY uncached/changed entry indices, `cache_hits`, and `cache_load_ms`.
    - `nativeIngestChunkToCache(cachePath, chunkJson)` ingests a batch on the bounded `rayon` pool, merges results into the Rust-managed cache, checkpoints atomically (`<cache_path>.tmp` → rename), and returns ONLY counts, warnings, and timing telemetry (`io_exif_ms`, `decode_ms`, `resize_and_features_ms`, `cache_save_ms`).

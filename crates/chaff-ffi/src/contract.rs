@@ -11,7 +11,7 @@ use chaff_core::{
     LumaStats, MediaId, MediaItem, MemeAssessment, MemeSignal, NoopFaceDetector, PerceptualHash,
     PlannedAction, ProtectionLock, QualityScore, ScanEntryInput, ScanReport, ScanResult,
     ScanWarning, SocialApp, SocialClassification, SocialSubGroup, discover_media_files,
-    finalize_ingested_records, ingest_entries_chunk, scan_entries_and_plan, shrink_image_atomic,
+    finalize_ingested_records, ingest_entries_chunk, scan_entries_and_plan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -152,6 +152,8 @@ pub struct PlannedUriAction {
     pub confidence: u8,
     pub meme_score: u8,
     pub protection_locks: Vec<ProtectionLock>,
+    pub expected_size_bytes: u64,
+    pub expected_modified_epoch_secs: u64,
     pub reclaimable_bytes: u64,
     /// Plain-language triggered signals (populated for meme transparency, `REQ-MEME-003`).
     #[serde(default)]
@@ -236,6 +238,7 @@ pub struct BurstGroupDto {
 /// Single image entry inside [`DuplicateGroupDto`] (kept Original or duplicate Copy).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DuplicateFrameDto {
+    pub protection_locks: Vec<ProtectionLock>,
     #[serde(with = "u64_decimal_str")]
     pub media_id: u64,
     pub path: String,
@@ -527,8 +530,9 @@ pub struct ShrinkTargetInput {
     pub path: String,
     #[serde(default)]
     pub content_uri: Option<String>,
-    #[serde(default)]
     pub protection_locks: Vec<ProtectionLock>,
+    pub expected_size_bytes: u64,
+    pub expected_modified_epoch_secs: u64,
 }
 
 /// Input payload for [`shrink_images_json`].
@@ -769,6 +773,10 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
             confidence: conf,
             meme_score,
             protection_locks: locks,
+            expected_size_bytes: items_by_id.get(&id).map_or(0, |it| it.byte_size),
+            expected_modified_epoch_secs: items_by_id
+                .get(&id)
+                .map_or(0, |it| it.modified_at_unix_secs),
             reclaimable_bytes: act.estimated_bytes_saved(),
             signals,
         });
@@ -909,6 +917,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
             let winner_item = items_by_id.get(&dup.winner_id)?;
             let winner = DuplicateFrameDto {
                 media_id: winner_item.id.get(),
+                protection_locks: winner_item.protection_locks().iter().copied().collect(),
                 path: winner_item.path.to_string_lossy().into_owned(),
                 folder_label: folder_label_for(&winner_item.path),
                 width: winner_item.dimensions.0,
@@ -937,6 +946,7 @@ fn build_scan_gallery_data(scan_res: ScanResult) -> ScanGalleryData {
                     };
                     Some(DuplicateFrameDto {
                         media_id: copy_item.id.get(),
+                        protection_locks: copy_item.protection_locks().iter().copied().collect(),
                         path: copy_item.path.to_string_lossy().into_owned(),
                         folder_label: folder_label_for(&copy_item.path),
                         width: copy_item.dimensions.0,
@@ -1065,14 +1075,13 @@ pub fn shrink_images_json(request_json: &str) -> String {
             config.ghost_diet_min_savings_pct = min_pct.clamp(1, 99);
         }
 
-        let mut targets = req.items;
-        for path in req.paths {
-            targets.push(ShrinkTargetInput {
-                path,
-                content_uri: None,
-                protection_locks: Vec::new(),
-            });
+        if !req.paths.is_empty() {
+            return Err(
+                "Ghost Diet requires structured items with locks, size and modification time"
+                    .into(),
+            );
         }
+        let targets = req.items;
 
         let mut shrunk_count = 0usize;
         let mut skipped_insufficient_savings_count = 0usize;
@@ -1096,7 +1105,12 @@ pub fn shrink_images_json(request_json: &str) -> String {
                 continue;
             }
 
-            match shrink_image_atomic(Path::new(&target.path), &config) {
+            match chaff_core::diet::shrink_image_checked(
+                Path::new(&target.path),
+                &config,
+                target.expected_size_bytes,
+                target.expected_modified_epoch_secs,
+            ) {
                 Ok(DietOutcome::Shrunk { saved_bytes, .. }) => {
                     shrunk_count += 1;
                     total_saved_bytes = total_saved_bytes.saturating_add(saved_bytes);
@@ -1106,6 +1120,15 @@ pub fn shrink_images_json(request_json: &str) -> String {
                         shrunk: true,
                         skipped_reason: None,
                         saved_bytes,
+                    });
+                }
+                Ok(DietOutcome::SkippedAnimation) => {
+                    results.push(ShrinkItemResult {
+                        path: target.path,
+                        content_uri: target.content_uri,
+                        shrunk: false,
+                        skipped_reason: Some("animation preserved".to_owned()),
+                        saved_bytes: 0,
                     });
                 }
                 Ok(DietOutcome::SkippedInsufficientSavings { .. }) => {

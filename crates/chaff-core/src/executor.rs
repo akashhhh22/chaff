@@ -35,13 +35,16 @@ pub struct UndoReport {
 /// - CLI / desktop uses [`LocalFsExecutor`] (`.chaff-trash/<run-id>/manifest.json` + atomic `.chaff.tmp`).
 /// - Android Phase 2 injects a JNI adapter backed by `MediaStore.createTrashRequest()`.
 pub trait MediaActionExecutor: Send + Sync {
-    /// Moves an unlocked `item` into reversible trash staging for `run_id` (`REQ-DEL-002`).
-    fn stage_to_trash(
+    /// Compute the write-ahead entry without moving the source (`REQ-DEL-002`).
+    fn prepare_trash(
         &self,
         run_id: &str,
         index: usize,
         item: &MediaItem,
     ) -> Result<UndoEntry, ChaffError>;
+
+    /// Move only after the full manifest has been published.
+    fn stage_to_trash(&self, run_id: &str, entry: &UndoEntry) -> Result<(), ChaffError>;
 
     /// Atomically persists `manifest` to `<trash_root>/.chaff-trash/<run_id>/manifest.json` (`REQ-DEL-002`).
     fn write_undo_manifest(&self, manifest: &UndoManifest) -> Result<PathBuf, ChaffError>;
@@ -69,13 +72,26 @@ fn validate_safe_run_id(run_id: &str) -> Result<(), ChaffError> {
 }
 
 fn move_file_resilient(src: &Path, dst: &Path) -> Result<(), ChaffError> {
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    if dst.try_exists()? {
+        return Err(ChaffError::RestoreTargetAlreadyExists(dst.to_owned()));
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        Err(e) => return Err(e.into()),
     }
 
     // Cross-volume fallback: copy -> verify BLAKE3 integrity -> sync -> unlink original
     let expected_hash = hash_reader_blake3(File::open(src)?)?;
-    fs::copy(src, dst)?;
+    let mut input = File::open(src)?;
+    let mut output = File::create_new(dst)?;
+    let copy = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    drop(input);
+    drop(output);
+    if let Err(err) = copy {
+        let _ = fs::remove_file(dst);
+        return Err(err.into());
+    }
     let copied_hash = hash_reader_blake3(File::open(dst)?)?;
     if copied_hash != expected_hash {
         let _ = fs::remove_file(dst);
@@ -121,7 +137,7 @@ impl LocalFsExecutor {
 }
 
 impl MediaActionExecutor for LocalFsExecutor {
-    fn stage_to_trash(
+    fn prepare_trash(
         &self,
         run_id: &str,
         index: usize,
@@ -133,19 +149,12 @@ impl MediaActionExecutor for LocalFsExecutor {
         let actual_size = meta.len();
         let actual_hash = hash_reader_blake3(File::open(&item.path)?)?;
 
-        let run_dir = self.trash_root.join(TRASH_DIR_NAME).join(run_id);
-        fs::create_dir_all(&run_dir)?;
-
         let base_name = item
             .path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("media.bin");
         let staged_rel = PathBuf::from(format!("{index}_{base_name}"));
-        let staged_full = run_dir.join(&staged_rel);
-
-        move_file_resilient(&item.path, &staged_full)?;
-
         Ok(UndoEntry {
             media_id: item.id,
             staged_relative_path: staged_rel,
@@ -156,11 +165,21 @@ impl MediaActionExecutor for LocalFsExecutor {
         })
     }
 
+    fn stage_to_trash(&self, run_id: &str, entry: &UndoEntry) -> Result<(), ChaffError> {
+        validate_safe_run_id(run_id)?;
+        let run_dir = self.trash_root.join(TRASH_DIR_NAME).join(run_id);
+        move_file_resilient(
+            &entry.original_path,
+            &run_dir.join(&entry.staged_relative_path),
+        )
+    }
+
     fn write_undo_manifest(&self, manifest: &UndoManifest) -> Result<PathBuf, ChaffError> {
         validate_safe_run_id(&manifest.run_id)?;
 
         let run_dir = self.trash_root.join(TRASH_DIR_NAME).join(&manifest.run_id);
-        fs::create_dir_all(&run_dir)?;
+        fs::create_dir_all(self.trash_root.join(TRASH_DIR_NAME))?;
+        fs::create_dir(&run_dir)?;
 
         let manifest_path = run_dir.join(MANIFEST_FILE_NAME);
         let tmp_path = run_dir.join("manifest.json.chaff.tmp");
@@ -179,6 +198,8 @@ impl MediaActionExecutor for LocalFsExecutor {
             return Err(ChaffError::Io(err));
         }
 
+        #[cfg(unix)]
+        File::open(&run_dir)?.sync_all()?;
         Ok(manifest_path)
     }
 
@@ -250,15 +271,37 @@ pub fn execute_plan(
         });
     }
 
+    // Publish the entire write-ahead manifest before any file can leave the gallery.
     let mut undo_entries = Vec::new();
+    if mode == ExecutionMode::StageToTrash {
+        for (action, item) in &resolved {
+            if action.kind().is_destructive() {
+                undo_entries.push(executor.prepare_trash(
+                    plan.run_id(),
+                    undo_entries.len(),
+                    item,
+                )?);
+            }
+        }
+    }
+    let manifest = UndoManifest {
+        run_id: plan.run_id().to_owned(),
+        created_at_unix_secs: plan.created_at_unix_secs(),
+        entries: undo_entries,
+    };
+    let manifest_path = if manifest.entries.is_empty() {
+        None
+    } else {
+        Some(executor.write_undo_manifest(&manifest)?)
+    };
+
     for (action, item) in resolved {
         match (mode, action.kind()) {
             (ExecutionMode::StageToTrash, ActionKind::AutoTrash | ActionKind::AutoPurge) => {
-                let entry =
-                    executor.stage_to_trash(plan.run_id(), undo_entries.len(), item)?;
+                let entry = &manifest.entries[trashed_count];
+                executor.stage_to_trash(plan.run_id(), entry)?;
                 bytes_reclaimed = bytes_reclaimed.saturating_add(entry.byte_size);
                 trashed_count += 1;
-                undo_entries.push(entry);
             }
             (ExecutionMode::AutoPurge, ActionKind::AutoTrash | ActionKind::AutoPurge) => {
                 let freed = executor.purge_item(item)?;
@@ -270,24 +313,13 @@ pub fn execute_plan(
                     shrunk_count += 1;
                     bytes_reclaimed = bytes_reclaimed.saturating_add(saved_bytes);
                 }
-                DietOutcome::SkippedInsufficientSavings { .. } => {
+                DietOutcome::SkippedInsufficientSavings { .. } | DietOutcome::SkippedAnimation => {
                     skipped_count += 1;
                 }
             },
             (ExecutionMode::DryRun, _) => unreachable!("DryRun handled prior to mutations"),
         }
     }
-
-    let manifest_path = if !undo_entries.is_empty() {
-        let manifest = UndoManifest {
-            run_id: plan.run_id().to_owned(),
-            created_at_unix_secs: plan.created_at_unix_secs(),
-            entries: undo_entries,
-        };
-        Some(executor.write_undo_manifest(&manifest)?)
-    } else {
-        None
-    };
 
     Ok(ExecutionReport {
         run_id: plan.run_id().to_owned(),
@@ -314,27 +346,35 @@ pub fn undo_run(trash_root: &Path, run_id: &str) -> Result<UndoReport, ChaffErro
     }
 
     let raw_json = fs::read(&manifest_path)?;
-    let manifest: UndoManifest = serde_json::from_slice(&raw_json)
-        .map_err(|e| ChaffError::ManifestJson(e.to_string()))?;
+    let manifest: UndoManifest =
+        serde_json::from_slice(&raw_json).map_err(|e| ChaffError::ManifestJson(e.to_string()))?;
 
-    // Pre-verify integrity & conflict-free destination paths before moving any file back.
+    // An entry may still be at its source, or already restored by a prior undo attempt.
+    let mut pending = Vec::new();
     for entry in &manifest.entries {
-        if entry.original_path.exists() {
-            return Err(ChaffError::RestoreTargetAlreadyExists(
-                entry.original_path.clone(),
-            ));
-        }
-        let staged_path = run_dir.join(&entry.staged_relative_path);
-        let actual_hash = hash_reader_blake3(File::open(&staged_path)?)?;
-        if actual_hash != entry.blake3_hash {
-            return Err(ChaffError::TrashIntegrityMismatch { path: staged_path });
+        let staged = run_dir.join(&entry.staged_relative_path);
+        let source = if staged.try_exists()? {
+            if entry.original_path.try_exists()? {
+                return Err(ChaffError::RestoreTargetAlreadyExists(
+                    entry.original_path.clone(),
+                ));
+            }
+            pending.push(entry);
+            &staged
+        } else {
+            &entry.original_path
+        };
+        if hash_reader_blake3(File::open(source)?)? != entry.blake3_hash {
+            return Err(ChaffError::TrashIntegrityMismatch {
+                path: source.clone(),
+            });
         }
     }
 
     let mut restored_count = 0usize;
     let mut restored_bytes = 0u64;
 
-    for entry in &manifest.entries {
+    for entry in pending {
         if let Some(parent) = entry.original_path.parent()
             && !parent.as_os_str().is_empty()
         {

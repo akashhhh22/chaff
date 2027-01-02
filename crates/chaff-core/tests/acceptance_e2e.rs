@@ -514,7 +514,8 @@ fn e2e_synthetic_phone_gallery_full_pipeline_and_lifecycle() {
             let (mut r, mut g, mut b) = if fy < hill {
                 (90.0 + fx * 60.0, 145.0 + fy * 70.0, 215.0 - fx * 30.0)
             } else if fx > 0.28 && fx < 0.68 && fy > 0.36 && fy < 0.80 {
-                (175.0 - (fy - 0.36) * 80.0, 125.0 + (fx - 0.28) * 60.0, 82.0)
+                // Keep the burst fixture outside the skin-tone range now that camera faces are shielded.
+                (82.0, 125.0 + (fx - 0.28) * 60.0, 175.0 - (fy - 0.36) * 80.0)
             } else {
                 (55.0 + fx * 45.0, 95.0 + fy * 55.0, 48.0 + fx * 30.0)
             };
@@ -874,5 +875,84 @@ fn step3_single_shared_preview_feature_parity() {
     assert!(
         prev_p_dist.abs_diff(full_p_dist) <= 4,
         "preview burst phash drift {prev_p_dist} vs full {full_p_dist}"
+    );
+}
+
+#[test]
+fn wave1_duplicate_survivors_resist_purge() {
+    for (folder, image, memes_only) in [
+        ("WhatsApp Images", synth_captioned_meme(800, 800), true),
+        ("WhatsApp Images", synth_captioned_meme(800, 800), false),
+        ("Screenshots", synth_ui_screenshot(256, 512), false),
+        ("Camera", synth_pocket_dark(256, 256), false),
+    ] {
+        let gallery = TempGallery::new("survivors");
+        let bytes = encode_jpeg(&image, 95);
+        for name in ["a.jpg", "b.jpg"] {
+            gallery.write_with_mtime(&format!("{folder}/{name}"), &bytes, 100);
+        }
+        let config = ChaffConfig {
+            memes_only,
+            meme_auto_purge: true,
+            ..Default::default()
+        };
+        let scan =
+            scan_and_plan(gallery.path(), &config, &NoopFaceDetector, 200000, "run").unwrap();
+        let winner = scan.duplicate_groups[0].winner_id;
+        let survivor = scan.items.iter().find(|i| i.id == winner).unwrap();
+        assert!(survivor.has_protection_lock(ProtectionLock::CameraOriginalProtected));
+        let executor = LocalFsExecutor::new(gallery.path(), config);
+        execute_plan(&scan.plan, &scan.items, ExecutionMode::AutoPurge, &executor).unwrap();
+        assert!(survivor.path.exists());
+    }
+}
+
+#[test]
+fn wave1_camera_face_is_shielded_even_when_defective() {
+    let gallery = TempGallery::new("camera_face");
+    let path = gallery.write(
+        "Camera/a.jpg",
+        &encode_jpeg(&synth_pocket_dark(128, 128), 95),
+    );
+    let entry = chaff_core::ScanEntryInput {
+        path,
+        content_uri: None,
+        size_bytes: None,
+        modified_epoch_secs: None,
+        date_taken_epoch_secs: None,
+        needs_exact_hash: true,
+        precomputed_face_score: Some(chaff_core::ConfidenceScore::new(95)),
+    };
+    let scan = chaff_core::scan_entries_and_plan(
+        &[entry],
+        &ChaffConfig::default(),
+        &NoopFaceDetector,
+        100,
+        "run",
+    )
+    .unwrap();
+    assert!(scan.items[0].has_protection_lock(ProtectionLock::FaceShieldProtected));
+    assert!(scan.plan.actions().is_empty());
+}
+
+#[test]
+fn wave1_patterned_portrait_is_not_a_poster() {
+    use chaff_core::FaceDetector;
+    let photo = RgbImage::from_fn(96, 96, |x, y| {
+        if (x as i32 - 48).pow(2) * 2 + (y as i32 - 48).pow(2) < 900 {
+            Rgb([200, 145, 110])
+        } else {
+            Rgb([
+                (x * 23) as u8,
+                if x % 2 == 0 { 25 } else { 225 },
+                (y * 17) as u8,
+            ])
+        }
+    });
+    assert!(
+        HeuristicFaceDetector
+            .face_confidence(&DynamicImage::ImageRgb8(photo))
+            .get()
+            >= 60
     );
 }

@@ -26,6 +26,56 @@ import java.io.File
 import java.nio.file.Files
 
 class ChaffAppVerificationTest {
+    @Test
+    fun wave1BurstConfirmationUsesCurrentWinnerLocksAndGeneration() {
+        val raw = """{"ok":true,"data":{"report":{},"burst_groups":[{
+            "group_id":"b","suggested_winner_uri":"content://a","frames":[
+                {"content_uri":"content://a","is_protected":true},
+                {"content_uri":"content://b","is_protected":false},
+                {"content_uri":"content://c","is_protected":true},
+                {"content_uri":"content://d","is_protected":false}
+            ]}]}}"""
+        val summary = ChaffContract.parseScanResponseJson(raw).getOrThrow()
+        val selected = setOf("content://a","content://b","content://c","content://d")
+        val winners = mapOf("b" to "content://b")
+        assertTrue(summary.burstTrashTargets(selected, winners, 8L, 9L).isEmpty())
+        assertEquals(listOf("content://d"),
+            summary.burstTrashTargets(selected, winners, 9L, 9L).map { it.contentUri })
+    }
+
+    @Test
+    fun wave1ProtectedCopyStaysVisibleWithoutReclaimableBytes() {
+        val raw = """{"ok":true,"data":{"report":{},"duplicate_groups":[{
+            "winner":{"content_uri":"content://media/1","protection_locks":["CameraOriginalProtected"]},
+            "copies":[{"content_uri":"content://media/2","byte_size":512,"protection_locks":["UserPinned"]}]
+        }]}}"""
+        val summary = ChaffContract.parseScanResponseJson(raw).getOrThrow()
+        val saved = ChaffContract.dashboardSummaryToJson(summary)
+        val restored = ChaffContract.dashboardSummaryFromJson(saved)
+        assertEquals(1, restored.duplicateGroups.single().copies.size)
+        assertEquals(0L, restored.bucketBytes(SmartBucket.DUPLICATES))
+        assertTrue(restored.duplicateTrashTargets(setOf("content://media/2")).isEmpty())
+        assertEquals("UserPinned", saved.getJSONArray("duplicate_groups").getJSONObject(0)
+            .getJSONArray("copies").getJSONObject(0).getJSONArray("protection_locks").getString(0))
+    }
+
+    @Test
+    fun wave1DietCarriesScanIdentityAndLocksAcrossRestore() {
+        val raw = """{"ok":true,"data":{"report":{},"actions":[{
+            "content_uri":"content://media/1","path":"/gallery/a.jpg","action_kind":"GhostDiet",
+            "clutter_kind":"OversizedKeeper","expected_size_bytes":3000000,
+            "expected_modified_epoch_secs":123,"protection_locks":["UserPinned"]
+        }]}}"""
+        val summary = ChaffContract.parseScanResponseJson(raw).getOrThrow()
+        val restored = ChaffContract.dashboardSummaryFromJson(ChaffContract.dashboardSummaryToJson(summary))
+        val item = JSONObject(ChaffContract.buildShrinkRequestJson(
+            restored.byBucket.getValue(SmartBucket.GHOST_DIET)
+        )).getJSONArray("items").getJSONObject(0)
+        assertEquals(3000000L, item.optLong("expected_size_bytes"))
+        assertEquals(123L, item.optLong("expected_modified_epoch_secs"))
+        assertEquals("UserPinned", item.getJSONArray("protection_locks").getString(0))
+    }
+
 
     @Test
     fun req_and_001_002_manifest_enforces_zero_internet_and_scoped_storage() {
@@ -1173,6 +1223,7 @@ class ChaffAppVerificationTest {
                     "is_exact": true,
                     "winner": {
                       "media_id": "9001",
+                      "protection_locks": ["CameraOriginalProtected"],
                       "path": "/storage/emulated/0/DCIM/Camera/PXL_1.jpg",
                       "folder_label": "Camera",
                       "width": 4000,
@@ -1185,6 +1236,7 @@ class ChaffAppVerificationTest {
                     "copies": [
                       {
                         "media_id": "9002",
+                        "protection_locks": [],
                         "path": "/storage/emulated/0/WhatsApp Images/IMG-WA1.jpg",
                         "folder_label": "WhatsApp Images",
                         "width": 4000,

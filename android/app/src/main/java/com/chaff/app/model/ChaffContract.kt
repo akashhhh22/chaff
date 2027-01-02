@@ -168,7 +168,14 @@ data class ActionCandidate(
     val memeScore: Int,
     val reclaimableBytes: Long,
     val signals: List<String> = emptyList(),
-)
+    val protectionLocks: List<String> = emptyList(),
+    val expectedSizeBytes: Long = -1,
+    val expectedModifiedEpochSecs: Long = -1,
+) {
+    val canShrink: Boolean
+        get() = bucket.isGhostDiet && actionKind == "GhostDiet" && protectionLocks.isEmpty() &&
+            expectedSizeBytes > 0 && expectedModifiedEpochSecs >= 0
+}
 
 data class ScanTimings(
     val mediaStoreQueryMs: Long = 0L,
@@ -202,7 +209,9 @@ data class DuplicateFrameCandidate(
     val contentUri: String,
     val dhashDistance: Int,
     val phashDistance: Int,
+    val protectionLocks: List<String>,
 ) {
+    val isProtected: Boolean get() = protectionLocks.isNotEmpty()
     fun resolutionLabel(): String = if (width > 0 && height > 0) "${width}×${height}" else "—"
 }
 
@@ -227,6 +236,24 @@ data class DashboardSummary(
     val skippedUnsupportedCount: Int = 0,
     val timings: ScanTimings? = null,
 ) {
+    fun burstTrashTargets(
+        selected: Set<String>,
+        overrides: Map<String, String>,
+        selectionGeneration: Long,
+        currentGeneration: Long,
+    ): List<BurstFrameCandidate> {
+        if (selectionGeneration != currentGeneration) return emptyList()
+        return burstGroups.flatMap { group ->
+            val winner = group.effectiveWinnerUri(overrides)
+            group.frames.filter { it.contentUri in selected && it.contentUri != winner && !it.isProtected }
+        }
+    }
+
+    fun duplicateTrashTargets(selected: Set<String>): List<DuplicateFrameCandidate> =
+        duplicateGroups.flatMap { group ->
+            group.copies.filter { it.contentUri in selected && !it.isProtected }
+        }
+
     fun bucketBytes(bucket: SmartBucket): Long =
         when (bucket) {
             SmartBucket.SOCIAL -> socialItems.sumOf { it.byteSize }
@@ -240,7 +267,7 @@ data class DashboardSummary(
                 byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
             }
             SmartBucket.DUPLICATES -> if (duplicateGroups.isNotEmpty()) {
-                duplicateGroups.sumOf { group -> group.copies.sumOf { it.byteSize } }
+                duplicateGroups.sumOf { group -> group.copies.filterNot { it.isProtected }.sumOf { it.byteSize } }
             } else {
                 byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
             }
@@ -553,6 +580,9 @@ object ChaffContract {
                     memeScore = act.optInt("meme_score", 0),
                     reclaimableBytes = act.optLong("reclaimable_bytes", 0L),
                     signals = signals,
+                    protectionLocks = parseStringList(act.optJSONArray("protection_locks")),
+                    expectedSizeBytes = act.optLong("expected_size_bytes", -1),
+                    expectedModifiedEpochSecs = act.optLong("expected_modified_epoch_secs", -1),
                 ),
             )
         }
@@ -590,6 +620,7 @@ object ChaffContract {
             byteSize = obj.optLong("byte_size", 0L).coerceAtLeast(0L),
             contentUri = uri,
             dhashDistance = obj.optInt("dhash_distance", 0).coerceAtLeast(0),
+            protectionLocks = parseStringList(obj.getJSONArray("protection_locks")),
             phashDistance = obj.optInt("phash_distance", 0).coerceAtLeast(0),
         )
     }
@@ -712,7 +743,9 @@ object ChaffContract {
                 JSONObject()
                     .put("path", item.path)
                     .put("content_uri", item.contentUri)
-                    .put("protection_locks", JSONArray()),
+                    .put("protection_locks", JSONArray(item.protectionLocks))
+                    .put("expected_size_bytes", item.expectedSizeBytes)
+                    .put("expected_modified_epoch_secs", item.expectedModifiedEpochSecs),
             )
         }
         return JSONObject()
@@ -775,6 +808,9 @@ object ChaffContract {
                         .put("confidence", item.confidence)
                         .put("meme_score", item.memeScore)
                         .put("reclaimable_bytes", item.reclaimableBytes)
+                        .put("protection_locks", JSONArray(item.protectionLocks))
+                        .put("expected_size_bytes", item.expectedSizeBytes)
+                        .put("expected_modified_epoch_secs", item.expectedModifiedEpochSecs)
                         .put("signals", signalsArr),
                 )
             }
@@ -846,6 +882,7 @@ object ChaffContract {
                 .put("content_uri", f.contentUri)
                 .put("dhash_distance", f.dhashDistance)
                 .put("phash_distance", f.phashDistance)
+                .put("protection_locks", JSONArray(f.protectionLocks))
 
         for (group in summary.duplicateGroups) {
             val copiesArr = JSONArray()
@@ -926,6 +963,9 @@ object ChaffContract {
                         memeScore = item.optInt("meme_score", 0),
                         reclaimableBytes = item.optLong("reclaimable_bytes", 0L),
                         signals = signals,
+                        protectionLocks = parseStringList(item.optJSONArray("protection_locks")),
+                        expectedSizeBytes = item.optLong("expected_size_bytes", -1),
+                        expectedModifiedEpochSecs = item.optLong("expected_modified_epoch_secs", -1),
                     ),
                 )
             }

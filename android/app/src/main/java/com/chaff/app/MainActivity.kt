@@ -185,6 +185,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
     var burstWinnerOverrides by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var pendingTrashUris by remember { mutableStateOf<List<Pair<String, Long>>>(emptyList()) }
+    var pendingDietGeneration by remember { mutableStateOf(-1L) }
     var pendingDietCandidates by remember { mutableStateOf<List<ActionCandidate>>(emptyList()) }
 
     LaunchedEffect(Unit) {
@@ -206,6 +207,8 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         val nextSummary = serviceState.latestSummary
         if (serviceState.completedVersion > lastAppliedCompletion && nextSummary != null) {
             summary = nextSummary
+            selectedUris = emptySet()
+            activeBucket = null
             burstWinnerOverrides = emptyMap()
             lastAppliedCompletion = serviceState.completedVersion
         }
@@ -401,7 +404,11 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     val dietWriteIntentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult(),
     ) { result ->
-        val targets = pendingDietCandidates
+        val currentDiet = summary?.byBucket?.get(SmartBucket.GHOST_DIET).orEmpty().toSet()
+        val targets = pendingDietCandidates.filter {
+            pendingDietGeneration == ScanForegroundService.uiState.value.completedVersion &&
+                it.canShrink && it in currentDiet
+        }
         pendingDietCandidates = emptyList()
         if (result.resultCode == Activity.RESULT_OK && targets.isNotEmpty()) {
             scope.launch {
@@ -519,6 +526,9 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         }
     }
 
+    fun currentReview(): DashboardSummary? =
+        summary?.takeIf { lastAppliedCompletion == ScanForegroundService.uiState.value.completedVersion }
+
     val currentBucket = activeBucket
     if (currentBucket == SmartBucket.DUPLICATES && summary?.duplicateGroups?.isNotEmpty() == true) {
         val dupGroups = summary?.duplicateGroups.orEmpty()
@@ -535,7 +545,8 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                     activeBucket = null
                 }
             },
-            onConfirmTrash = { chosen ->
+            onConfirmTrash = {
+                val chosen = currentReview()?.duplicateTrashTargets(selectedUris).orEmpty()
                 if (chosen.isEmpty()) return@DuplicatesReviewSheet
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                     scope.launch {
@@ -559,6 +570,9 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         val bursts = summary?.burstGroups.orEmpty()
         BurstsReviewSheet(
             burstGroups = bursts,
+            selectedFrames = summary?.burstTrashTargets(
+                selectedUris, burstWinnerOverrides, lastAppliedCompletion, serviceState.completedVersion
+            ).orEmpty(),
             winnerOverrides = burstWinnerOverrides,
             selectedUris = selectedUris,
             isApplying = isApplyingAction,
@@ -581,7 +595,11 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                     activeBucket = null
                 }
             },
-            onConfirmTrash = { chosen ->
+            onConfirmTrash = {
+                val chosen = summary?.burstTrashTargets(
+                    selectedUris, burstWinnerOverrides, lastAppliedCompletion,
+                    ScanForegroundService.uiState.value.completedVersion,
+                ).orEmpty()
                 if (chosen.isEmpty()) return@BurstsReviewSheet
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                     scope.launch {
@@ -623,7 +641,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 }
             },
             onConfirmTrash = { chosen ->
-                if (chosen.isEmpty()) return@SocialReviewSheet
+                if (currentReview() == null || chosen.isEmpty()) return@SocialReviewSheet
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                     scope.launch {
                         snackbarHostState.showSnackbar(
@@ -666,7 +684,10 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 }
             },
             onConfirmAction = {
-                val chosen = candidates.filter { it.contentUri in selectedUris }
+                val chosen = currentReview()?.byBucket?.get(currentBucket).orEmpty().filter {
+                    it.contentUri in selectedUris && it.protectionLocks.isEmpty() &&
+                        (!currentBucket.isGhostDiet || it.canShrink)
+                }
                 if (chosen.isEmpty()) return@BucketReviewSheet
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                     scope.launch {
@@ -680,6 +701,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 val uris = chosen.map { Uri.parse(it.contentUri) }
                 isApplyingAction = true
                 if (currentBucket.isGhostDiet) {
+                    pendingDietGeneration = lastAppliedCompletion
                     pendingDietCandidates = chosen
                     val pendingIntent = MediaStore.createWriteRequest(context.contentResolver, uris)
                     dietWriteIntentLauncher.launch(
@@ -1378,14 +1400,14 @@ private fun DuplicatesReviewSheet(
     repository: GalleryRepository,
     onToggleCopyUri: (String) -> Unit,
     onDismiss: () -> Unit,
-    onConfirmTrash: (List<DuplicateFrameCandidate>) -> Unit,
+    onConfirmTrash: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var previewFrame by remember { mutableStateOf<Pair<String, DuplicateFrameCandidate>?>(null) }
 
     val allCopies = remember(groups) { groups.flatMap { it.copies } }
     val selectedCopies = remember(allCopies, selectedUris) {
-        allCopies.filter { it.contentUri in selectedUris }
+        allCopies.filter { it.contentUri in selectedUris && !it.isProtected }
     }
     val selectedBytes = remember(selectedCopies) { selectedCopies.sumOf { it.byteSize } }
 
@@ -1547,7 +1569,7 @@ private fun DuplicatesReviewSheet(
                 }
 
                 Button(
-                    onClick = { onConfirmTrash(selectedCopies) },
+                    onClick = onConfirmTrash,
                     enabled = selectedCopies.isNotEmpty() && !isApplying,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(0.64f),
@@ -1630,7 +1652,7 @@ private fun DuplicateCompareTile(
                 }
             }
 
-            if (!isOriginal) {
+            if (!isOriginal && !frame.isProtected) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1664,7 +1686,7 @@ private fun DuplicateCompareTile(
                 modifier = Modifier.align(Alignment.BottomStart),
             ) {
                 Text(
-                    text = badgeText,
+                    text = if (!isOriginal && frame.isProtected) "Protected" else badgeText,
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1780,13 +1802,10 @@ private fun BurstsReviewSheet(
     onToggleUri: (String) -> Unit,
     onSetWinner: (String, String) -> Unit,
     onDismiss: () -> Unit,
-    onConfirmTrash: (List<BurstFrameCandidate>) -> Unit,
+    selectedFrames: List<BurstFrameCandidate>,
+    onConfirmTrash: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val allFrames = remember(burstGroups) { burstGroups.flatMap { it.frames } }
-    val selectedFrames = remember(allFrames, selectedUris) {
-        allFrames.filter { it.contentUri in selectedUris }
-    }
     val selectedBytes = remember(selectedFrames) { selectedFrames.sumOf { it.byteSize } }
 
     ModalBottomSheet(
@@ -1893,7 +1912,7 @@ private fun BurstsReviewSheet(
                 }
 
                 Button(
-                    onClick = { onConfirmTrash(selectedFrames) },
+                    onClick = onConfirmTrash,
                     enabled = selectedFrames.isNotEmpty() && !isApplying,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(0.64f),

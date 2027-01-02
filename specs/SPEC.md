@@ -46,17 +46,15 @@ Scanning and signal extraction MUST keep per-worker heap memory bounded regardle
 `chaff-core` MUST isolate planning/scoring from OS storage mutations via an injectable `MediaActionExecutor` trait:
 ```rust
 pub trait MediaActionExecutor: Send + Sync {
-    fn execute(
-        &self,
-        plan: &ActionPlan,
-        mode: DeletionMode,
-    ) -> Result<ExecutionReport, ChaffError>;
-
-    fn undo(&self, trash_root: &Path, run_id: &str) -> Result<UndoReport, ChaffError>;
+    fn prepare_trash(&self, run_id: &str, index: usize, item: &MediaItem) -> Result<UndoEntry, ChaffError>;
+    fn write_undo_manifest(&self, manifest: &UndoManifest) -> Result<PathBuf, ChaffError>;
+    fn stage_to_trash(&self, run_id: &str, entry: &UndoEntry) -> Result<(), ChaffError>;
+    fn purge_item(&self, item: &MediaItem) -> Result<u64, ChaffError>;
+    fn shrink_item(&self, item: &MediaItem) -> Result<DietOutcome, ChaffError>;
 }
 ```
-- **Current target (`chaff-cli`)**: `FsMediaActionExecutor` implements dry-run reporting, `.chaff-trash/<run-id>/` staging with JSON manifest undo, atomic `.chaff.tmp` Ghost Diet replacement, and explicit `AutoPurge`.
-- **Future target (Android JNI/FFI)**: Platform host injects an executor delegating trash staging and user confirmation to Android `MediaStore.createTrashRequest()` without altering `chaff-core` domain or planning logic.
+- In `chaff-cli`, `execute_plan`, `LocalFsExecutor` and `undo_run` implement dry-run reporting, `.chaff-trash/<run-id>/` staging with JSON manifest undo, atomic `.chaff.tmp` Ghost Diet replacement, and explicit `AutoPurge`.
+- The Android host consumes the mapped plan and review groups over JNI and requests user confirmation through `MediaStore.createTrashRequest()` or `MediaStore.createWriteRequest()`.
 
 ---
 
@@ -94,7 +92,7 @@ pub trait MediaActionExecutor: Send + Sync {
 `ProtectionLock` MUST explicitly enumerate non-destructive retention locks:
 - `FaceShieldProtected` (human face detected via `FaceDetector`)
 - `UserPinned` (explicit user allowlist / lock marker)
-- `CanonicalOriginal` (elected survivor of an exact or near-duplicate cluster)
+- `CameraOriginalProtected` (canonical survivor of an exact or near-duplicate cluster, regardless of origin)
 - `BurstWinner` (elected sharpest/best-exposed frame of a camera burst)
 - **Safety Invariant**: Any `MediaItem` with `!item.protection_locks.is_empty()` (`item.is_protected() == true`) is ineligible for `Trash*` or `Purge*` actions during planning and MUST be hard-rejected by `MediaActionExecutor` if ever targeted.
 
@@ -112,12 +110,12 @@ All two-phase workflow payloads MUST be serializable (`serde`) and deterministic
 1. Partition scanned files by `byte_size`; unique file sizes skip full-file hashing unless required downstream.
 2. Stream-hash candidate files in fixed chunks (e.g., `64 KiB`) with pure-Rust `blake3`.
 3. Group identical 32-byte BLAKE3 digests into exact-duplicate clusters (`len >= 2`).
-4. Elect exactly one survivor per cluster (`ProtectionLock::CanonicalOriginal`) ordered by:
+4. Elect exactly one survivor per cluster (`ProtectionLock::CameraOriginalProtected`) ordered by:
    1. Highest `FolderOrigin` priority (`Camera` strictly beats `WhatsApp`, `Telegram`, and `Downloads`);
    2. Presence of `CameraExif::has_optical_signature()`;
    3. Earliest capture/modification timestamp;
    4. Lexicographically smallest canonical path (for 100% determinism).
-5. Schedule all remaining cluster members for `ActionKind::TrashDuplicate` with `ConfidenceScore(100)`.
+5. Schedule only unlocked remaining cluster members for `ActionKind::TrashDuplicate` with `ConfidenceScore(100)`.
 
 ### `REQ-DUP-002` — Ultra-Strict Anchor Near-Duplicate Clustering (`dHash`/`pHash`)
 Core safety invariant: **"If unsure, keep both."**
@@ -129,6 +127,8 @@ Core safety invariant: **"If unsure, keep both."**
    - Aspect ratio match: `|ratio_a - ratio_b| <= 0.04` (`near_dup_max_aspect_delta = 0.04`);
    - Mean luminance match: `|mean_luma_a - mean_luma_b| <= 12.0` (`near_dup_max_luma_delta = 12.0`, when luminance stats are supplied).
 4. Each cluster attaches `ProtectionLock::CameraOriginalProtected` to its anchor winner and marks unlocked direct matches as near-duplicates.
+
+Every exact and near-duplicate winner MUST retain `CameraOriginalProtected` through all downstream stages, including meme-only planning and permanent purge. A meme, expired screenshot or defective frame elected as the survivor cannot be removed from the same plan.
 
 ### `REQ-DUP-003` — Burst "Best-Shot" Judge
 1. **Timestamp Precedence**: Determine each frame's capture timestamp strictly in order:
@@ -219,9 +219,9 @@ To guarantee real family/friend photos received over WhatsApp or Telegram (which
        fn detect_faces(&self, preview: &RgbPreview) -> Result<FaceDetection, ChaffError>;
    }
    ```
-2. Whenever `FaceDetector::detect_faces` reports `face_count >= 1` with `max_confidence >= face_shield_min_confidence` (default `60`), the scanner attaches `ProtectionLock::FaceShieldProtected` to the `MediaItem`.
+2. Whenever `FaceDetector::detect_faces` reports `face_count >= 1` with `max_confidence >= face_shield_min_confidence` (default `60`), the scanner attaches `ProtectionLock::FaceShieldProtected` to the `MediaItem` for every origin, including Camera and optical EXIF captures, when shielding is enabled.
 3. `ProtectionLock::FaceShieldProtected` unconditionally overrides `MemeScore` (even `MemeScore == 100`), preventing any `TrashMeme` or `PurgeMeme` action from being planned or executed.
-4. **Graphic Poster/Flyer Guard**: `HeuristicFaceDetector` MUST cap heuristic confidence below `face_shield_threshold` on graphic posters/flyers (high posterized palette concentration `>= 60%` top-8 9-bit bins combined with multi-band sharp text strokes across the canvas, or hyper-saturated poster orange/gold fills), preventing college event posters from being falsely locked as portraits.
+4. **Graphic Poster/Flyer Guard**: `HeuristicFaceDetector` MUST cap heuristic confidence below `face_shield_threshold` on graphic posters/flyers (high posterized palette concentration `>= 60%` top-8 9-bit bins combined with multi-band sharp text strokes across the canvas, or the same palette concentration combined with hyper-saturated poster orange/gold fills), preventing college event posters from being falsely locked as portraits. Edge bands alone MUST NOT suppress confidence on a patterned portrait.
 
 ### `REQ-MEME-003` — Automatic Meme Deletion Policy (`StageToTrash` Default, Opt-In `AutoPurge`)
 Unlocked items (`protection_locks.is_empty()`) that pass all multi-gate rules in `REQ-MEME-001` (`MemeScore >= meme_threshold`, strong visual proof, and Camera/EXIF hard guard):
@@ -255,7 +255,7 @@ Items with `FolderOrigin::Camera` OR authentic optical `CameraExif::has_optical_
 ## 7. "Ghost Diet" Compaction Requirements (`REQ-DIET-*`)
 
 ### `REQ-DIET-001` — Ghost Diet Eligibility & Pure-Rust Re-Encoding
-Unlocked or keeper photos retained in the gallery (`Keep`, `CanonicalOriginal`, `BurstWinner`, or `FaceShieldProtected`) whose `byte_size >= diet_min_bytes` (default `1_500_000` bytes / configurable in tests) are eligible for `ActionKind::GhostDiet`:
+Only unlocked keeper photos retained in the gallery whose `byte_size >= diet_min_bytes` (default `1_500_000` bytes / configurable in tests) are eligible for `ActionKind::GhostDiet`:
 - Decode via `image`, optionally cap ultra-large dimensions to `diet_max_edge` (e.g., `2560px` or preserve dimensions when `diet_max_edge == None`) via `fast_image_resize`, and re-encode using pure-Rust `image` JPEG encoder (configurable quality, default `80`) while preserving original modification timestamp (`File::set_modified`).
 
 ### `REQ-DIET-002` — Minimum 25% Size-Reduction Gate (`>= 25%` Smaller)
@@ -265,11 +265,11 @@ If `new_size * 4 > original_size * 3`, the temporary file MUST be deleted immedi
 
 ### `REQ-DIET-003` — Crash-Safe Atomic Temp-File Replacement (`.chaff.tmp`)
 Ghost Diet MUST NEVER truncate or overwrite an original image directly in place:
-1. Write encoded output to `<original_file_name>.chaff.tmp` in the exact same parent directory as the original file.
+1. Preserve EXIF (including orientation) and ICC metadata when re-encoding still JPEG, PNG and WebP images. Return `SkippedAnimation` for animated WebP, APNG and all GIF inputs without modifying them. Exclusively create and write encoded output to `<original_file_name>.chaff.tmp` in the exact same parent directory as the original file.
 2. Flush buffers and call `File::sync_all()` on `.chaff.tmp`.
-3. Verify `.chaff.tmp` is non-empty, decodable/valid, and satisfies `REQ-DIET-002` (`>= 25%` smaller).
+3. Fully decode `.chaff.tmp`, verify the expected pixel dimensions and require that it satisfies `REQ-DIET-002` (`>= 25%` smaller).
 4. Atomically replace the target via `std::fs::rename(&tmp_path, &original_path)`.
-5. On any error at steps 1–4, remove `.chaff.tmp` (`let _ = std::fs::remove_file(&tmp_path);`) so zero corrupt originals or leftover `.chaff.tmp` files exist.
+5. On any error at steps 1–4, clean up only the temporary file created by this operation. An existing temporary file belongs to another operation and MUST remain untouched.
 
 ---
 
@@ -277,15 +277,15 @@ Ghost Diet MUST NEVER truncate or overwrite an original image directly in place:
 
 ### `REQ-DEL-001` — Two-Phase `Plan -> Execute` & Zero-Mutation `DryRun`
 1. **Phase 1 (`plan_gallery`)**: Pure read-only scan + scoring returning an `ActionPlan`. Phase 1 MUST NOT create directories, write temp files, move files, or mutate mtimes.
-2. **Phase 2 (`MediaActionExecutor::execute`)**: Consumes `&ActionPlan` and `DeletionMode`:
+2. **Phase 2** uses `execute_plan` with the plan, scanned items, execution mode and an injected `MediaActionExecutor`.
    - `DeletionMode::DryRun` MUST return a complete projected `ExecutionReport` while performing **zero** filesystem writes, renames, or deletions (no `.chaff-trash` folder created).
 
 ### `REQ-DEL-002` — `StageToTrash` with `.chaff-trash/<run-id>/manifest.json` & Lossless Undo
 In `DeletionMode::StageToTrash` (the default active mode):
 1. Create `.chaff-trash/<run-id>/` inside the gallery root (or configured trash root).
-2. Move each planned unlocked trash candidate into `.chaff-trash/<run-id>/<index>_<filename>` via `std::fs::rename` (falling back to copy + BLAKE3 verify + unlink only across mount boundaries).
-3. Write `UndoManifest` atomically (via `.chaff.tmp` + rename) to `.chaff-trash/<run-id>/manifest.json`.
-4. `MediaActionExecutor::undo(trash_root, run_id)` reads `manifest.json`, verifies each staged file's `blake3_hash`, restores every file back to `original_path` (creating missing parent folders if needed), refuses to silently clobber an unexpected conflicting file at `original_path`, and removes the empty `.chaff-trash/<run-id>/` directory upon clean completion.
+2. Prepare every unlocked trash entry without moving files. Publish the full write-ahead `UndoManifest` by flushing and syncing a temporary file and renaming it to `manifest.json` before the first move. Refuse to reuse an existing run directory.
+3. Move each target into `.chaff-trash/<run-id>/<index>_<filename>` via rename. Only a cross-device error allows copy, sync, BLAKE3 verification and unlink.
+4. `undo_run(trash_root, run_id)` accepts a partially completed run. It verifies an entry already at its original location against the recorded hash and skips it if the staged copy is absent. It verifies each staged file's `blake3_hash`, restores every file back to `original_path` (creating missing parent folders if needed), refuses to silently clobber an unexpected conflicting file at `original_path`, and removes the empty `.chaff-trash/<run-id>/` directory upon clean completion.
 
 ### `REQ-DEL-003` — Explicit `AutoPurge` & Hard `ProtectionLock` Rejection (`ChaffError::ProtectedItemViolation`)
 1. Permanent deletion (`std::fs::remove_file`) is executed ONLY when `DeletionMode::AutoPurge` is explicitly passed.

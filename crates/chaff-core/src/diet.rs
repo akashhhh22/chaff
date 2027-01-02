@@ -2,14 +2,17 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
-use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, ImageFormat, ImageReader, RgbImage, RgbaImage};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbImage,
+    RgbaImage,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ChaffConfig;
@@ -19,6 +22,7 @@ use crate::model::{ActionKind, ActionPlan, ClutterKind, ConfidenceScore, MediaId
 /// Result of attempting Ghost Diet atomic shrink-in-place on one image (`REQ-DIET-001..003`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DietOutcome {
+    SkippedAnimation,
     /// Image shrank by at least `config.ghost_diet_min_savings_pct` (default `>= 25%`) and
     /// atomically replaced the original file via `<filename>.chaff.tmp`.
     Shrunk {
@@ -39,7 +43,7 @@ impl DietOutcome {
     pub const fn saved_bytes(&self) -> u64 {
         match *self {
             Self::Shrunk { saved_bytes, .. } => saved_bytes,
-            Self::SkippedInsufficientSavings { .. } => 0,
+            Self::SkippedInsufficientSavings { .. } | Self::SkippedAnimation => 0,
         }
     }
 
@@ -57,9 +61,6 @@ struct TempFileGuard {
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
         Self { path, armed: true }
     }
 
@@ -187,150 +188,214 @@ fn downscale_color_if_needed(
     }
 }
 
-fn encode_preserving_format(
-    path: &Path,
+fn encode_still(
     img: &DynamicImage,
-    format: ImageFormat,
-    jpeg_quality: u8,
-) -> Result<Vec<u8>, ChaffError> {
-    let mut encoded = Vec::new();
-    match format {
-        ImageFormat::Jpeg => {
-            let rgb = img.to_rgb8();
-            let mut enc = JpegEncoder::new_with_quality(&mut encoded, jpeg_quality.clamp(1, 100));
-            enc.encode(
-                rgb.as_raw(),
-                rgb.width(),
-                rgb.height(),
-                ExtendedColorType::Rgb8,
-            )
-            .map_err(|e| ChaffError::ImageEncodeFailed {
-                path: path.to_path_buf(),
-                reason: e.to_string(),
-            })?;
-        }
-        ImageFormat::Png => {
-            let enc =
-                PngEncoder::new_with_quality(&mut encoded, CompressionType::Best, PngFilter::Adaptive);
-            if img.color().has_alpha() {
-                let rgba = img.to_rgba8();
-                enc.write_image(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
-                    ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| ChaffError::ImageEncodeFailed {
-                    path: path.to_path_buf(),
-                    reason: e.to_string(),
-                })?;
-            } else {
-                let rgb = img.to_rgb8();
-                enc.write_image(
-                    rgb.as_raw(),
-                    rgb.width(),
-                    rgb.height(),
-                    ExtendedColorType::Rgb8,
-                )
-                .map_err(|e| ChaffError::ImageEncodeFailed {
-                    path: path.to_path_buf(),
-                    reason: e.to_string(),
-                })?;
-            }
-        }
-        ImageFormat::WebP => {
-            img.write_to(&mut Cursor::new(&mut encoded), ImageFormat::WebP)
-                .map_err(|e| ChaffError::ImageEncodeFailed {
-                    path: path.to_path_buf(),
-                    reason: e.to_string(),
-                })?;
-        }
-        unsupported => {
-            return Err(ChaffError::ImageEncodeFailed {
-                path: path.to_path_buf(),
-                reason: format!("unsupported Ghost Diet format {unsupported:?}"),
-            });
-        }
+    mut encoder: impl ImageEncoder,
+    exif: Option<Vec<u8>>,
+    profile: Option<Vec<u8>>,
+) -> image::ImageResult<()> {
+    if let Some(metadata) = exif {
+        encoder
+            .set_exif_metadata(metadata)
+            .map_err(image::ImageError::Unsupported)?;
     }
-    Ok(encoded)
+    if let Some(icc) = profile {
+        encoder
+            .set_icc_profile(icc)
+            .map_err(image::ImageError::Unsupported)?;
+    }
+    img.write_with_encoder(encoder)
+}
+
+fn valid_replacement<R: std::io::BufRead + std::io::Seek>(
+    reader: ImageReader<R>,
+    expected: (u32, u32),
+) -> bool {
+    reader
+        .decode()
+        .is_ok_and(|img| img.dimensions() == expected)
 }
 
 /// Atomically re-encodes `path` into a sibling `<filename>.chaff.tmp` file (optionally capping
 /// dimensions to `config.ghost_diet_max_edge` via `fast_image_resize`), replacing the original
 /// ONLY if savings meet `config.ghost_diet_min_savings_pct` (`>= 25%` default) (`REQ-DIET-001..003`).
 pub fn shrink_image_atomic(path: &Path, config: &ChaffConfig) -> Result<DietOutcome, ChaffError> {
-    let tmp_path = sibling_temp_path(path)?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
+    let meta = fs::symlink_metadata(path)?;
+    shrink_image_checked(path, config, meta.len(), modified_secs(&meta)?)
+}
 
-    let orig_meta = fs::metadata(path)?;
-    let old_size = orig_meta.len();
+fn modified_secs(meta: &fs::Metadata) -> std::io::Result<u64> {
+    Ok(meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs())
+}
+
+/// Check the scan snapshot before processing and again at the replacement boundary.
+pub fn shrink_image_checked(
+    path: &Path,
+    config: &ChaffConfig,
+    old_size: u64,
+    expected_modified_secs: u64,
+) -> Result<DietOutcome, ChaffError> {
+    let verify = || -> Result<_, ChaffError> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file()
+            || meta.len() != old_size
+            || modified_secs(&meta)? != expected_modified_secs
+        {
+            return Err(ChaffError::InvalidTrashTarget {
+                path: path.to_owned(),
+                reason: "media changed since scan".into(),
+            });
+        }
+        Ok(meta.modified()?)
+    };
+    let orig_modified = verify()?;
     if old_size == 0 {
         return Err(ChaffError::ImageDecodeFailed {
             path: path.to_path_buf(),
             reason: "source file is empty".to_owned(),
         });
     }
-    let orig_modified = orig_meta.modified().ok();
-
     let reader = ImageReader::open(path)?.with_guessed_format()?;
-    let target_format = ImageFormat::from_path(path)
-        .ok()
-        .or_else(|| reader.format())
-        .unwrap_or(ImageFormat::Jpeg);
-
-    let decoded = reader.decode().map_err(|e| ChaffError::ImageDecodeFailed {
-        path: path.to_path_buf(),
+    let decode_error = |e: image::ImageError| ChaffError::ImageDecodeFailed {
+        path: path.to_owned(),
+        reason: e.to_string(),
+    };
+    let format = reader.format();
+    let mut decoder: Box<dyn ImageDecoder> = match format {
+        Some(ImageFormat::Gif) => return Ok(DietOutcome::SkippedAnimation),
+        Some(ImageFormat::WebP) => {
+            let webp =
+                image::codecs::webp::WebPDecoder::new(reader.into_inner()).map_err(decode_error)?;
+            if webp.has_animation() {
+                return Ok(DietOutcome::SkippedAnimation);
+            }
+            Box::new(webp)
+        }
+        Some(ImageFormat::Png) => {
+            let png =
+                image::codecs::png::PngDecoder::new(reader.into_inner()).map_err(decode_error)?;
+            if png.is_apng().map_err(decode_error)? {
+                return Ok(DietOutcome::SkippedAnimation);
+            }
+            Box::new(png)
+        }
+        _ => Box::new(reader.into_decoder().map_err(decode_error)?),
+    };
+    let exif = decoder.exif_metadata().map_err(decode_error)?;
+    let profile = decoder.icc_profile().map_err(decode_error)?;
+    let decoded = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+    let resized = downscale_color_if_needed(decoded, config.ghost_diet_max_edge)?;
+    let dimensions = resized.dimensions();
+    let mut encoded_bytes = Vec::new();
+    match format {
+        Some(ImageFormat::Jpeg) => encode_still(
+            &resized,
+            JpegEncoder::new_with_quality(
+                &mut encoded_bytes,
+                config.ghost_diet_jpeg_quality.clamp(1, 100),
+            ),
+            exif,
+            profile,
+        ),
+        Some(ImageFormat::Png) => encode_still(
+            &resized,
+            PngEncoder::new_with_quality(
+                &mut encoded_bytes,
+                CompressionType::Best,
+                PngFilter::Adaptive,
+            ),
+            exif,
+            profile,
+        ),
+        Some(ImageFormat::WebP) => encode_still(
+            &resized,
+            image::codecs::webp::WebPEncoder::new_lossless(&mut encoded_bytes),
+            exif,
+            profile,
+        ),
+        _ => {
+            return Err(ChaffError::ImageEncodeFailed {
+                path: path.to_owned(),
+                reason: "unsupported format".into(),
+            });
+        }
+    }
+    .map_err(|e| ChaffError::ImageEncodeFailed {
+        path: path.to_owned(),
         reason: e.to_string(),
     })?;
+    drop(resized);
 
-    let resized = downscale_color_if_needed(decoded, config.ghost_diet_max_edge)?;
-    let encoded_bytes =
-        encode_preserving_format(path, &resized, target_format, config.ghost_diet_jpeg_quality)?;
-
+    let tmp_path = sibling_temp_path(path)?;
+    let mut guard;
     // Write and sync sibling `.chaff.tmp`, closing handle before size check / rename (Windows-safe).
     {
-        let mut tmp_file = File::create(&tmp_path)?;
+        let mut tmp_file = File::create_new(&tmp_path)?;
+        guard = TempFileGuard::new(tmp_path.clone());
         tmp_file.write_all(&encoded_bytes)?;
         tmp_file.flush()?;
+        tmp_file.set_modified(orig_modified)?;
         tmp_file.sync_all()?;
     }
 
+    drop(encoded_bytes);
     let new_size = fs::metadata(&tmp_path)?.len();
     let min_savings_pct = config.ghost_diet_min_savings_pct.min(99);
     let max_allowed = ((u128::from(old_size) * u128::from(100 - min_savings_pct)) / 100) as u64;
 
     if new_size == 0 || new_size >= max_allowed {
-        let _ = fs::remove_file(&tmp_path);
-        guard.disarm();
         return Ok(DietOutcome::SkippedInsufficientSavings {
             original_bytes: old_size,
             candidate_bytes: new_size,
         });
     }
 
-    // Confirm `.chaff.tmp` header is validly decodable before replacing the original file.
+    // Decode all pixels before replacing the original.
     {
         let check_reader = ImageReader::open(&tmp_path)?.with_guessed_format()?;
-        check_reader
-            .into_dimensions()
-            .map_err(|e| ChaffError::ImageDecodeFailed {
+        if !valid_replacement(check_reader, dimensions) {
+            return Err(ChaffError::ImageDecodeFailed {
                 path: tmp_path.clone(),
-                reason: e.to_string(),
-            })?;
+                reason: "invalid replacement image".to_owned(),
+            });
+        }
     }
 
+    if verify()? != orig_modified {
+        return Err(ChaffError::InvalidTrashTarget {
+            path: path.to_owned(),
+            reason: "media changed while shrinking".into(),
+        });
+    }
     fs::rename(&tmp_path, path)?;
     guard.disarm();
-
-    if let Some(mtime) = orig_modified
-        && let Ok(replaced) = File::options().write(true).open(path)
-    {
-        let _ = replaced.set_modified(mtime);
-    }
 
     Ok(DietOutcome::Shrunk {
         original_bytes: old_size,
         new_bytes: new_size,
         saved_bytes: old_size - new_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn wave1_truncated_pixel_data_is_not_a_valid_replacement() {
+        let mut bytes = Vec::new();
+        DynamicImage::new_rgb8(32, 32)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+        bytes.truncate(idat + 5);
+        let reader = || ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png);
+        assert_eq!(reader().into_dimensions().unwrap(), (32, 32));
+        assert!(!valid_replacement(reader(), (32, 32)));
+    }
 }

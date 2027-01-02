@@ -247,7 +247,7 @@ fn req_diet_003_ghost_diet_uses_atomic_chaff_tmp_and_cleans_up_on_failure() {
     assert!(!expected_ok_tmp.exists());
 
     // Case B: corrupt/unreadable payload paired with pre-existing stale `.chaff.tmp` artifact
-    // must fail cleanly, leave original bytes untouched, and ensure `.chaff.tmp` is cleaned up.
+    // must leave both the original and an unowned temporary file untouched.
     let bad_payload = b"corrupt-non-jpeg-bytes-must-never-be-truncated";
     let fail_path = sandbox.write_file("DCIM/Camera/atomic_fail.jpg", bad_payload);
     let fail_tmp = sibling_temp_path(&fail_path).unwrap();
@@ -256,7 +256,7 @@ fn req_diet_003_ghost_diet_uses_atomic_chaff_tmp_and_cleans_up_on_failure() {
 
     let res = shrink_image_atomic(&fail_path, &config);
     assert!(res.is_err());
-    assert!(!fail_tmp.exists(), "no orphaned .chaff.tmp may remain after failure");
+    assert_eq!(fs::read(&fail_tmp).unwrap(), b"stale_partial_tmp");
     assert_eq!(
         hash_bytes_blake3(&fs::read(&fail_path).unwrap()),
         digest_before,
@@ -467,13 +467,12 @@ fn req_arch_004_injectable_media_action_executor_mock_boundary() {
     }
 
     impl MediaActionExecutor for MockAndroidMediaStoreExecutor {
-        fn stage_to_trash(
+        fn prepare_trash(
             &self,
             _run_id: &str,
             index: usize,
             item: &MediaItem,
         ) -> Result<UndoEntry, ChaffError> {
-            self.trashed_paths.lock().unwrap().push(item.path.clone());
             Ok(UndoEntry {
                 media_id: item.id,
                 staged_relative_path: PathBuf::from(format!("mediastore_{index}")),
@@ -482,6 +481,11 @@ fn req_arch_004_injectable_media_action_executor_mock_boundary() {
                 byte_size: item.byte_size,
                 modified_at_unix_secs: item.modified_at_unix_secs,
             })
+        }
+
+        fn stage_to_trash(&self, _run_id: &str, entry: &UndoEntry) -> Result<(), ChaffError> {
+            self.trashed_paths.lock().unwrap().push(entry.original_path.clone());
+            Ok(())
         }
 
         fn write_undo_manifest(&self, manifest: &UndoManifest) -> Result<PathBuf, ChaffError> {
@@ -642,4 +646,126 @@ fn edge_undo_run_rejects_traversal_and_missing_manifest() {
         undo_run(sandbox.path(), "nonexistent-run"),
         Err(ChaffError::UndoManifestNotFound(_))
     ));
+}
+
+#[test]
+fn wave1_diet_respects_another_writers_temp() {
+    let dir = TempSandbox::new("exclusive");
+    let bytes = encode_jpeg(&synth_smooth_sky_horizon(800, 600), 100);
+    let path = dir.write_file("image.jpg", &bytes);
+    let tmp = dir.write_file("image.jpg.chaff.tmp", b"another writer");
+    assert!(shrink_image_atomic(&path, &ChaffConfig::default()).is_err());
+    assert_eq!(fs::read(tmp).unwrap(), b"another writer");
+    assert!(fs::read(path).unwrap() == bytes);
+}
+
+#[test]
+fn wave1_diet_preserves_portrait_orientation() {
+    let dir = TempSandbox::new("orientation");
+    let mut bytes = encode_jpeg(&synth_smooth_sky_horizon(800, 600), 100);
+    let app1 = b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    bytes.splice(2..2, app1.iter().copied());
+    let path = dir.write_file("portrait.jpg", &bytes);
+    assert!(
+        shrink_image_atomic(&path, &ChaffConfig::default())
+            .unwrap()
+            .was_shrunk()
+    );
+    let mut decoder = image::ImageReader::open(path)
+        .unwrap()
+        .into_decoder()
+        .unwrap();
+    let orientation = image::ImageDecoder::orientation(&mut decoder).unwrap();
+    let mut image = DynamicImage::from_decoder(decoder).unwrap();
+    image.apply_orientation(orientation);
+    assert_eq!(image.dimensions(), (600, 800));
+}
+
+#[test]
+fn wave1_diet_skips_animation() {
+    let dir = TempSandbox::new("animated");
+    let mut still = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(synth_smooth_sky_horizon(32, 32))
+        .write_to(&mut still, ImageFormat::WebP)
+        .unwrap();
+    let mut bytes =
+        b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\x1f\0\0\x1f\0\0ANIM\x06\0\0\0\0\0\0\0\0\0"
+            .to_vec();
+    let payload = &still.get_ref()[12..];
+    for _ in 0..3 {
+        bytes.extend_from_slice(b"ANMF");
+        bytes.extend_from_slice(&(16 + payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"\0\0\0\0\0\0\x1f\0\0\x1f\0\0\x64\0\0\0");
+        bytes.extend_from_slice(payload);
+    }
+    let len = bytes.len() as u32 - 8;
+    bytes[4..8].copy_from_slice(&len.to_le_bytes());
+    assert!(image::load_from_memory(&bytes).is_ok());
+    for (name, data) in [
+        ("animated.webp", bytes.as_slice()),
+        ("image.gif", b"GIF89a".as_slice()),
+    ] {
+        let path = dir.write_file(name, data);
+        assert!(
+            !shrink_image_atomic(&path, &ChaffConfig::default())
+                .unwrap()
+                .was_shrunk()
+        );
+        assert!(fs::read(path).unwrap() == data);
+    }
+}
+
+#[test]
+fn wave1_manifest_failure_prevents_first_move() {
+    let dir = TempSandbox::new("wal");
+    let path = dir.write_file("a.jpg", &encode_jpeg(&synth_smooth_sky_horizon(64, 64), 90));
+    let item = disk_media_item(&path);
+    let mut plan = ActionPlan::new("run", 100).unwrap();
+    plan.try_add_action(
+        &item,
+        ActionKind::AutoTrash,
+        ClutterKind::PocketDark,
+        ConfidenceScore::MAX,
+        item.byte_size,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join(".chaff-trash/run/manifest.json")).unwrap();
+    let exec = LocalFsExecutor::new(dir.path(), ChaffConfig::default());
+    assert!(execute_plan(&plan, &[item], ExecutionMode::StageToTrash, &exec).is_err());
+    assert!(path.exists());
+}
+
+#[test]
+fn wave1_undo_recovers_partial_staging() {
+    let dir = TempSandbox::new("partial");
+    let exec = LocalFsExecutor::new(dir.path(), ChaffConfig::default());
+    let mut entries = Vec::new();
+    for name in ["a.jpg", "b.jpg"] {
+        let path = dir.write_file(name, &encode_jpeg(&synth_smooth_sky_horizon(64, 64), 90));
+        let item = disk_media_item(&path);
+        entries.push(UndoEntry {
+            media_id: item.id,
+            original_path: path,
+            staged_relative_path: name.into(),
+            blake3_hash: item.blake3_hash,
+            byte_size: item.byte_size,
+            modified_at_unix_secs: item.modified_at_unix_secs,
+        });
+    }
+    exec.write_undo_manifest(&UndoManifest {
+        run_id: "partial".into(),
+        created_at_unix_secs: 10,
+        entries,
+    })
+    .unwrap();
+    fs::rename(
+        dir.path().join("a.jpg"),
+        dir.path().join(".chaff-trash/partial/a.jpg"),
+    )
+    .unwrap();
+    assert_eq!(exec.undo("partial").unwrap().restored_count, 1);
+    assert_eq!(
+        fs::read(dir.path().join("a.jpg")).unwrap(),
+        fs::read(dir.path().join("b.jpg")).unwrap()
+    );
 }

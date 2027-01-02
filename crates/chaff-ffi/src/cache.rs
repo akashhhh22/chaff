@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{AndroidMediaEntry, IngestedRecordDto};
 
 pub const CACHE_SCHEMA_VERSION: u32 = 4;
+const FACE_HEURISTIC_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -83,6 +84,8 @@ impl CacheEntryV3 {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheFileV3 {
     pub schema_version: u32,
+    #[serde(default)]
+    pub face_heuristic_version: u32,
     pub entries: Vec<CacheEntryV3>,
     #[serde(default)]
     pub skipped: Vec<SkippedCacheEntry>,
@@ -125,6 +128,12 @@ fn load_state_from_disk(path: &Path) -> (CacheMap, SkippedMap) {
 
     let mut map = HashMap::with_capacity(parsed.entries.len());
     for entry in parsed.entries {
+        // Earlier heuristics capped patterned portraits at 30 even without a graphic palette.
+        if parsed.face_heuristic_version < FACE_HEURISTIC_VERSION
+            && entry.record.meme_assessment.face_confidence.get() == 30
+        {
+            continue;
+        }
         map.insert(entry.key(), entry);
     }
     let mut skipped = HashMap::with_capacity(parsed.skipped.len());
@@ -146,6 +155,7 @@ fn save_map_atomic(path: &Path, map: &CacheMap, skipped: &SkippedMap) -> Result<
     let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
     let payload = CacheFileV3 {
         schema_version: CACHE_SCHEMA_VERSION,
+        face_heuristic_version: FACE_HEURISTIC_VERSION,
         entries: map.values().cloned().collect(),
         skipped: skipped.values().cloned().collect(),
     };

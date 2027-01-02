@@ -28,8 +28,8 @@ use crate::meme::{
     evaluate_meme_from_preview, record_meme_assessment,
 };
 use crate::model::{
-    ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId,
-    MediaItem, ProtectionLock,
+    ActionPlan, ClutterKind, ConfidenceScore, Disposition, FolderOrigin, MediaId, MediaItem,
+    ProtectionLock,
 };
 use crate::quality::{LumaStats, classify_quality_defect, compute_luma_stats_from_preview};
 use crate::screenshot::{
@@ -435,14 +435,6 @@ fn ingest_entry(
     ))
 }
 
-fn is_camera_keeper(item: &MediaItem) -> bool {
-    item.origin == FolderOrigin::Camera
-        || item
-            .exif
-            .as_ref()
-            .is_some_and(CameraExif::has_optical_signature)
-}
-
 /// Streams all supported media under `root` in parallel via `rayon`, immediately dropping decoded
 /// `DynamicImage` frames inside each worker closure (`REQ-ARCH-003`), and builds a deterministic
 /// [`ActionPlan`].
@@ -572,7 +564,7 @@ pub fn finalize_ingested_records(
         let shield_triggered = config.face_shield_enabled
             && assess.face_confidence >= config.effective_face_shield_threshold();
         assess.face_shield_triggered = shield_triggered;
-        if shield_triggered && !is_camera_keeper(&item) {
+        if shield_triggered {
             item.add_protection_lock(ProtectionLock::FaceShieldProtected);
             assess.recommended_disposition = Disposition::Keep;
         }
@@ -664,34 +656,11 @@ pub fn finalize_ingested_records(
                 items[idx].add_protection_lock(ProtectionLock::BurstWinner);
             }
         }
-        for c in exact_clusters.iter().chain(near_clusters.iter()) {
-            if let Some(&idx) = index_by_id.get(&c.winner_id) {
-                let item = &items[idx];
-                let is_unprotected_meme = !is_camera_keeper(item)
-                    && !item.is_protected()
-                    && meme_by_id
-                        .get(&c.winner_id)
-                        .is_some_and(|m| m.recommended_disposition != Disposition::Keep);
-                let is_expired_screen = evaluate_screenshot_expiration(
-                    item,
-                    flat_ui_by_id.get(&c.winner_id).copied(),
-                    now_epoch_secs,
-                    config,
-                )
-                .is_some();
-                let is_optical_defect = !is_screenshot(
-                    item,
-                    flat_ui_by_id.get(&c.winner_id).copied(),
-                    config,
-                ) && luma_by_id
-                    .get(&c.winner_id)
-                    .and_then(|s| classify_quality_defect(item, s, config))
-                    .is_some();
-
-                if !is_unprotected_meme && !is_expired_screen && !is_optical_defect {
-                    items[idx].add_protection_lock(ProtectionLock::CameraOriginalProtected);
-                }
-            }
+    }
+    // A cluster's last copy must survive even a memes-only purge.
+    for cluster in exact_clusters.iter().chain(&near_clusters) {
+        if let Some(&idx) = index_by_id.get(&cluster.winner_id) {
+            items[idx].add_protection_lock(ProtectionLock::CameraOriginalProtected);
         }
     }
 
@@ -771,15 +740,11 @@ pub fn finalize_ingested_records(
         }
     }
 
-    for item in &mut items {
+    for item in &items {
         if scheduled_ids.contains(&item.id) {
             continue;
         }
-        if let Some(assess) = meme_by_id.get_mut(&item.id) {
-            if assess.face_shield_triggered && !is_camera_keeper(item) {
-                item.add_protection_lock(ProtectionLock::FaceShieldProtected);
-                assess.recommended_disposition = Disposition::Keep;
-            }
+        if let Some(assess) = meme_by_id.get(&item.id) {
             let verdict = record_meme_assessment(&mut plan, item, assess, config)?;
             if verdict.into_action_kind().is_some() {
                 scheduled_ids.insert(item.id);

@@ -417,11 +417,15 @@ fn req_and_diet_shrink_images_json_compacts_unlocked_and_skips_protected() {
     let req = ShrinkImagesRequest {
         items: vec![
             ShrinkTargetInput {
+                expected_size_bytes: bloated_bytes.len() as u64,
+                expected_modified_epoch_secs: 1_800_000_000,
                 path: unlocked_path.to_string_lossy().into_owned(),
                 content_uri: Some("content://media/external/images/media/201".to_owned()),
                 protection_locks: Vec::new(),
             },
             ShrinkTargetInput {
+                expected_size_bytes: bloated_bytes.len() as u64,
+                expected_modified_epoch_secs: 1_800_000_000,
                 path: locked_path.to_string_lossy().into_owned(),
                 content_uri: Some("content://media/external/images/media/202".to_owned()),
                 protection_locks: vec![ProtectionLock::FaceShieldProtected],
@@ -1678,4 +1682,67 @@ fn ffi_emits_duplicate_groups_with_winner_and_copies() {
     assert_eq!(grp.copies[0].folder_label, "WhatsApp Images");
     assert_eq!(grp.copies[0].dhash_distance, 0);
     assert_eq!(grp.copies[0].phash_distance, 0);
+}
+
+#[test]
+fn wave1_duplicate_and_camera_face_locks_survive_wire_mapping() {
+    let dir = FfiSandbox::new("locked");
+    let bytes = encode_stored_png(64, 64, |_, _| [0; 3]);
+    let camera = dir.write_with_mtime("Camera/a.png", &bytes, 100);
+    let copy = dir.write_with_mtime("WhatsApp Images/b.png", &bytes, 100);
+    let request = serde_json::json!({
+        "entries":[{"path":camera,"content_uri":"content://a"},{"path":copy,"content_uri":"content://b"}],
+        "face_scores":{"content://a":95,"content://b":91}
+    });
+    let out: serde_json::Value =
+        serde_json::from_str(&scan_gallery_json(&request.to_string())).unwrap();
+    let group = &out["data"]["duplicate_groups"][0];
+    assert_eq!(
+        group["copies"][0]["protection_locks"],
+        serde_json::json!(["FaceShieldProtected"])
+    );
+    assert!(
+        group["winner"]["protection_locks"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("FaceShieldProtected"))
+    );
+}
+
+#[test]
+fn wave1_diet_rejects_stale_or_missing_identity() {
+    let dir = FfiSandbox::new("stale");
+    let bytes = encode_stored_png(128, 128, |_, _| [120; 3]);
+    for (size, mtime) in [(bytes.len() + 1, 100), (bytes.len(), 101), (0, 0)] {
+        let path = dir.write_with_mtime("a.png", &bytes, 100);
+        let mut item = serde_json::json!({"path":path, "protection_locks":[]});
+        if size > 0 {
+            item["expected_size_bytes"] = size.into();
+            item["expected_modified_epoch_secs"] = mtime.into();
+        }
+        let req = serde_json::json!({"items":[item]});
+        let raw = shrink_images_json(&req.to_string());
+        assert!(fs::read(&path).unwrap() == bytes, "{raw}");
+    }
+}
+
+#[test]
+fn wave1_old_poster_cap_requires_fresh_face_detection() {
+    let dir = FfiSandbox::new("old_cap");
+    let cache = dir.path().join("cache.json");
+    let bytes = encode_stored_png(64, 64, |_, _| [150; 3]);
+    let path = dir.write_with_mtime("a.png", &bytes, 100);
+    let entries = serde_json::json!([{"path":path,"size_bytes":bytes.len(),
+        "modified_epoch_secs":100,"content_uri":"content://a"}]);
+    let request = serde_json::json!({"entries": entries, "face_scores":{"content://a":30}});
+    let cache_path = cache.to_str().unwrap();
+    ingest_chunk_to_cache_json(cache_path, &request.to_string());
+    let mut disk: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    disk.as_object_mut()
+        .unwrap()
+        .remove("face_heuristic_version");
+    fs::write(&cache, disk.to_string()).unwrap();
+    let out: FfiResponse<DiffCacheData> =
+        serde_json::from_str(&diff_cache_json(cache_path, &entries.to_string())).unwrap();
+    assert_eq!(out.data.unwrap().missing.len(), 1);
 }
