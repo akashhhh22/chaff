@@ -35,7 +35,7 @@ use crate::quality::{LumaStats, classify_quality_defect, compute_luma_stats_from
 use crate::screenshot::{
     compute_flat_ui_ratio_from_preview, evaluate_screenshot_expiration, is_screenshot,
 };
-use crate::social::{SocialClassification, classify_social};
+use crate::social::{SocialClassification, classify_social_with_hints};
 
 const TRASH_DIR_NAME: &str = ".chaff-trash";
 const MAX_INGEST_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -833,7 +833,11 @@ pub fn finalize_ingested_records(
         let ratio = flat_ui_by_id.get(&item.id).copied();
         let is_shot = is_screenshot(item, ratio, config);
         let is_repeated_forward = forward_counts.get(&item.id).copied().unwrap_or(1) > 1;
-        if let Some(cls) = classify_social(item, is_repeated_forward, is_shot) {
+        let is_poster = meme_by_id.get(&item.id).is_some_and(|m| {
+            m.is_poster_or_flyer && !m.is_document_note && !m.face_shield_triggered
+        });
+        if let Some(cls) = classify_social_with_hints(item, is_repeated_forward, is_shot, is_poster)
+        {
             social_classifications.insert(item.id, cls);
         }
     }

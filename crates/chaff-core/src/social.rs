@@ -48,6 +48,7 @@ pub enum SocialSubGroup {
     RepeatedForward,
     StatusOrStorySave,
     ChatScreenshot,
+    PosterOrFlyer,
     Other,
 }
 
@@ -61,6 +62,7 @@ impl SocialSubGroup {
             Self::RepeatedForward => "Repeated Forward",
             Self::StatusOrStorySave => "Status / Story",
             Self::ChatScreenshot => "Chat Screenshot",
+            Self::PosterOrFlyer => "Posters & Flyers",
             Self::Other => "Other",
         }
     }
@@ -208,6 +210,7 @@ fn detect_sub_group(
     app: SocialApp,
     is_repeated_forward: bool,
     is_screenshot_item: bool,
+    is_poster_or_flyer: bool,
 ) -> SocialSubGroup {
     if is_screenshot_item
         || stem_lower.starts_with("screenshot")
@@ -235,6 +238,10 @@ fn detect_sub_group(
         return SocialSubGroup::RepeatedForward;
     }
 
+    if is_poster_or_flyer {
+        return SocialSubGroup::PosterOrFlyer;
+    }
+
     if segments
         .iter()
         .any(|s| matches!(s.as_str(), "private" | "received" | "whatsapp images" | "telegram images"))
@@ -251,14 +258,15 @@ fn detect_sub_group(
 }
 
 /// Classifies `item` into a [`SocialClassification`] strictly from reliable path, filename, and
-/// duplicate-cluster evidence (`REQ-SOC-001`).
+/// visual/cluster hints (`REQ-SOC-001`).
 ///
 /// Hard invariant (`REQ-SOC-002`): items with `FolderOrigin::Camera` or optical
 /// `CameraExif::has_optical_signature()` ALWAYS return `None`.
-pub fn classify_social(
+pub fn classify_social_with_hints(
     item: &MediaItem,
     is_repeated_forward: bool,
     is_screenshot_item: bool,
+    is_poster_or_flyer: bool,
 ) -> Option<SocialClassification> {
     // REQ-SOC-002: Camera originals and optical-EXIF personal photos NEVER enter Social mode.
     if item.origin == FolderOrigin::Camera
@@ -297,6 +305,7 @@ pub fn classify_social(
         app,
         is_repeated_forward,
         is_screenshot_item,
+        is_poster_or_flyer,
     );
 
     Some(SocialClassification {
@@ -305,4 +314,17 @@ pub fn classify_social(
         is_duplicate_or_forward: is_repeated_forward,
         evidence: evidence.to_owned(),
     })
+}
+
+/// Classifies `item` into a [`SocialClassification`] strictly from reliable path, filename, and
+/// duplicate-cluster evidence (`REQ-SOC-001`).
+///
+/// Hard invariant (`REQ-SOC-002`): items with `FolderOrigin::Camera` or optical
+/// `CameraExif::has_optical_signature()` ALWAYS return `None`.
+pub fn classify_social(
+    item: &MediaItem,
+    is_repeated_forward: bool,
+    is_screenshot_item: bool,
+) -> Option<SocialClassification> {
+    classify_social_with_hints(item, is_repeated_forward, is_screenshot_item, false)
 }

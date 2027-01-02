@@ -203,6 +203,7 @@ Total score is clamped to `0..=100` via `ConfidenceScore::clamped`. Classificati
 - **Gate 2 (No Metadata-Only Trigger)**: Metadata/origin signals (`MissingOpticalExif`, `MessagingOrDownloadOrigin`, `RepeatedForwardBoost`) MUST NEVER classify an image as a meme without at least one strong visual meme signal (`CaptionBarAnatomy` or `SyntheticPaletteOrMemeAspect`).
 - **Gate 3 (Camera / Optical EXIF Hard Guard)**: Items with `FolderOrigin::Camera` OR optical `CameraExif::has_optical_signature()` are NEVER marked as memes unless strong visual meme proof exists (`CaptionBarAnatomy` AND `SyntheticPaletteOrMemeAspect`: explicit caption-bar boundary + high text-stroke density + non-natural graphic structure).
 - **Gate 4 (Protection Locks)**: Any `ProtectionLock` (`FaceShieldProtected`, `UserPinned`, `CameraOriginalProtected`, `BurstWinner`) unconditionally overrides meme classification to `Keep`.
+- **Gate 5 (Document / College Notes Protection)**: If `is_document_or_note_page` detects a uniform light paper/whiteboard background in the **middle 60%** of the frame (`>= 52%` low-chroma pixels with `luma >= 165` and `max(r,g,b) - min(r,g,b) <= 30`) AND periodic horizontal text/handwriting strokes across multiple middle rows, the image is **NEVER** classified as a Meme (`Disposition::Keep`).
 
 ### `REQ-MEME-002` — Pluggable `FaceDetector` Trait & `FaceShieldProtected` Lock
 To guarantee real family/friend photos received over WhatsApp or Telegram (which strip EXIF) are **NEVER** mistaken for memes and auto-deleted:
@@ -219,6 +220,7 @@ To guarantee real family/friend photos received over WhatsApp or Telegram (which
    ```
 2. Whenever `FaceDetector::detect_faces` reports `face_count >= 1` with `max_confidence >= face_shield_min_confidence` (default `60`), the scanner attaches `ProtectionLock::FaceShieldProtected` to the `MediaItem`.
 3. `ProtectionLock::FaceShieldProtected` unconditionally overrides `MemeScore` (even `MemeScore == 100`), preventing any `TrashMeme` or `PurgeMeme` action from being planned or executed.
+4. **Graphic Poster/Flyer Guard**: `HeuristicFaceDetector` MUST cap heuristic confidence below `face_shield_threshold` on graphic posters/flyers (high posterized palette concentration `>= 60%` top-8 9-bit bins combined with multi-band sharp text strokes across the canvas, or hyper-saturated poster orange/gold fills), preventing college event posters from being falsely locked as portraits.
 
 ### `REQ-MEME-003` — Automatic Meme Deletion Policy (`StageToTrash` Default, Opt-In `AutoPurge`)
 Unlocked items (`protection_locks.is_empty()`) that pass all multi-gate rules in `REQ-MEME-001` (`MemeScore >= meme_threshold`, strong visual proof, and Camera/EXIF hard guard):
@@ -233,10 +235,11 @@ Unlocked items (`protection_locks.is_empty()`) that pass all multi-gate rules in
 ### `REQ-SOC-001` — Reliable `SocialApp` & `SocialSubGroup` Classification
 Social mode groups non-camera media strictly from reliable folder segments, OEM Android `MediaStore` `relative_path` conventions, explicit filename prefixes, and duplicate/near-duplicate cluster membership (never guessing from visual style alone):
 - **`SocialApp`**: `WhatsApp`, `Instagram`, `Telegram`, `Snapchat`, `Reddit`, `TwitterX`, `Facebook`, `Messenger`, `Discord`, `OtherSocial`.
-- **`SocialSubGroup`**: `Received`, `Sent`, `RepeatedForward`, `StatusOrStorySave`, `ChatScreenshot`, `Other`.
+- **`SocialSubGroup`**: `Received`, `Sent`, `RepeatedForward`, `StatusOrStorySave`, `ChatScreenshot`, `PosterOrFlyer`, `Other`.
   - Reliable folder cues: e.g., `WhatsApp Images/Sent/` → `WhatsApp` + `Sent`; `WhatsApp Images/.Statuses/` or `Status`/`Story` folder → `StatusOrStorySave`; `Android/media/com.whatsapp/...`, `Pictures/Instagram/`, `DCIM/Snapchat/`, `Pictures/Telegram/`, `Pictures/Reddit/`, `Pictures/Twitter/`, `Pictures/Facebook/`, `Pictures/Messenger/`, `Pictures/Discord/`.
   - Reliable filename cues: `IMG-YYYYMMDD-WA*`/`STK-*-WA*` → `WhatsApp`, `FB_IMG_*` → `Facebook`, `Snapchat-*` → `Snapchat`, `RDT_*` → `Reddit`, and OEM Samsung/Pixel app-tagged screenshots (`Screenshot_*_<AppName>`) → `<App>` + `ChatScreenshot`.
-  - Cluster cue: items belonging to an exact-duplicate or near-duplicate cluster (`cluster_size >= 2`) inside a social app classify as `RepeatedForward` (unless more specific `ChatScreenshot`, `Sent`, or `StatusOrStorySave` applies) and carry an explicit duplicate/repeated-forward badge.
+  - Poster/flyer cue: non-camera social-app images (not a white-paper study note and not Face-Shielded) with high posterized palette concentration + sharp text strokes across multiple horizontal bands classify as `PosterOrFlyer` (`"Posters & Flyers"` chip in Social mode, `0` pre-selected).
+  - Cluster cue: items belonging to an exact-duplicate or near-duplicate cluster (`cluster_size >= 2`) inside a social app classify as `RepeatedForward` (unless more specific `ChatScreenshot`, `Sent`, `StatusOrStorySave`, or `PosterOrFlyer` applies) and carry an explicit duplicate/repeated-forward badge.
 
 ### `REQ-SOC-002` — Camera & Optical-EXIF Hard Exclusion Invariant
 Items with `FolderOrigin::Camera` OR authentic optical `CameraExif::has_optical_signature()` MUST NEVER appear in Social mode, regardless of filename, subfolder hints, or duplicate cluster membership.

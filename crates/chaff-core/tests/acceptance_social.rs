@@ -198,3 +198,23 @@ fn req_soc_002_camera_origin_and_optical_exif_never_enter_social_mode() {
     let cls = classify_social(&snap_save, false, false).expect("non-EXIF Snapchat save");
     assert_eq!(cls.app, SocialApp::Snapchat);
 }
+
+#[test]
+fn req_soc_001_poster_or_flyer_subgroup_classified_for_social_graphics() {
+    let poster = make_item("WhatsApp Images/IMG-20270102-WA0505.jpg", None);
+    let cls = chaff_core::classify_social_with_hints(&poster, false, false, true)
+        .expect("WhatsApp poster classification");
+    assert_eq!(cls.app, SocialApp::WhatsApp);
+    assert_eq!(cls.sub_group, SocialSubGroup::PosterOrFlyer);
+    assert_eq!(cls.sub_group.display_name(), "Posters & Flyers");
+
+    // Sent / ChatScreenshot remain more specific than PosterOrFlyer
+    let sent_poster = make_item("WhatsApp Images/Sent/IMG-20270102-WA0506.jpg", None);
+    let cls_sent = chaff_core::classify_social_with_hints(&sent_poster, false, false, true)
+        .expect("Sent poster");
+    assert_eq!(cls_sent.sub_group, SocialSubGroup::Sent);
+
+    // Camera original NEVER becomes PosterOrFlyer in Social mode
+    let cam_poster = make_item("DCIM/Camera/IMG_20270102_POSTER.jpg", Some(optical_exif()));
+    assert!(chaff_core::classify_social_with_hints(&cam_poster, false, false, true).is_none());
+}

@@ -37,7 +37,7 @@ pub use hash::{
 };
 pub use meme::{
     FaceDetector, HeuristicFaceDetector, MemeAssessment, MemeSignal, NoopFaceDetector,
-    evaluate_meme, plan_meme_cleanup, record_meme_assessment,
+    evaluate_meme, is_document_or_note_page, plan_meme_cleanup, record_meme_assessment,
 };
 pub use model::{
     ActionKind, ActionPlan, CameraExif, ClutterKind, ConfidenceScore, Disposition, ExecutionMode,
@@ -54,7 +54,9 @@ pub use screenshot::{
     compute_flat_ui_ratio, evaluate_screenshot_expiration, is_screenshot,
     sweep_expired_screenshots,
 };
-pub use social::{SocialApp, SocialClassification, SocialSubGroup, classify_social};
+pub use social::{
+    SocialApp, SocialClassification, SocialSubGroup, classify_social, classify_social_with_hints,
+};
 
 /// Workspace version marker.
 pub const WORKSPACE_READY: bool = true;

@@ -773,3 +773,120 @@ fn step4_real_white_bar_captioned_meme_is_still_flagged() {
     assert_eq!(assess.recommended_disposition, Disposition::AutoTrash);
     assert!(assess.meme_score >= config.effective_meme_threshold());
 }
+
+// ===========================================================================
+// Real College Gallery Regression Tests (Notes & Event Posters)
+// ===========================================================================
+
+/// White/cream college notes page with dark handwriting strokes across top, middle, and bottom.
+fn synth_college_notes_page(w: u32, h: u32) -> RgbImage {
+    let mut img = RgbImage::from_pixel(w, h, Rgb([246, 241, 228])); // warm cream paper
+    // Faint notebook horizontal rule lines
+    for y in (40..h).step_by(42) {
+        for x in 0..w {
+            img.put_pixel(x, y, Rgb([208, 214, 226]));
+        }
+    }
+    // Periodic dark ink handwriting strokes across top, middle, and bottom lines
+    for line_idx in 0..((h.saturating_sub(60)) / 42) {
+        let base_y = 32 + line_idx * 42;
+        for x in (w / 10)..((w * 9) / 10) {
+            let word_gap = (x / 52).is_multiple_of(5);
+            let stroke = !word_gap && ((x % 13) < 4);
+            if stroke {
+                for dy in 0..10u32 {
+                    let y = (base_y + dy).min(h - 1);
+                    img.put_pixel(x, y, Rgb([34, 38, 48]));
+                }
+            }
+        }
+    }
+    img
+}
+
+/// Warm orange/gold WhatsApp college event poster with bold text bands across top, middle, and bottom.
+fn synth_orange_college_poster(w: u32, h: u32) -> RgbImage {
+    let mut img = RgbImage::from_pixel(w, h, Rgb([236, 134, 36])); // warm orange background
+    // Gold/amber central banner shape (triggers naive YCbCr skin-tone detector!)
+    for y in (h * 18 / 100)..(h * 82 / 100) {
+        for x in (w * 12 / 100)..(w * 88 / 100) {
+            img.put_pixel(x, y, Rgb([242, 168, 52]));
+        }
+    }
+    // Deep maroon footer ribbon
+    for y in (h * 84 / 100)..h {
+        for x in 0..w {
+            img.put_pixel(x, y, Rgb([108, 24, 24]));
+        }
+    }
+    // Bold text blocks in top, middle, and bottom bands
+    let stamp_text_band = |img: &mut RgbImage, y0: u32, y1: u32, color: Rgb<u8>| {
+        for y in y0..y1 {
+            for x in (w / 8)..((w * 7) / 8) {
+                if !((x / 30).is_multiple_of(5)) && (x % 14) < 6 {
+                    img.put_pixel(x, y, color);
+                }
+            }
+        }
+    };
+    stamp_text_band(&mut img, h * 6 / 100, h * 14 / 100, Rgb([255, 255, 255]));
+    stamp_text_band(&mut img, h * 40 / 100, h * 52 / 100, Rgb([32, 18, 12]));
+    stamp_text_band(&mut img, h * 62 / 100, h * 70 / 100, Rgb([255, 255, 255]));
+    stamp_text_band(&mut img, h * 88 / 100, h * 94 / 100, Rgb([255, 232, 160]));
+    img
+}
+
+#[test]
+fn college_notes_page_in_whatsapp_is_never_flagged_as_meme() {
+    let config = ChaffConfig {
+        meme_threshold: ConfidenceScore::new(40),
+        meme_score_threshold: ConfidenceScore::new(40),
+        ..ChaffConfig::default()
+    };
+    let notes_rgb = synth_college_notes_page(800, 1000);
+    let (mut item, dyn_img) =
+        make_media_item("WhatsApp Images/IMG-20270102-WA0201.jpg", &notes_rgb, None);
+    let assess = evaluate_meme(&mut item, &dyn_img, 2, &config, &NoopFaceDetector);
+
+    assert!(assess.is_document_note, "cream handwritten notes page must detect as document/note");
+    assert_eq!(
+        assess.recommended_disposition,
+        Disposition::Keep,
+        "college notes page must NEVER be flagged as Meme (score={}, signals={:?})",
+        assess.meme_score.get(),
+        assess.signals
+    );
+}
+
+#[test]
+fn warm_orange_college_poster_not_face_shielded_while_real_portrait_is_protected() {
+    let config = ChaffConfig::default();
+    let heuristic = HeuristicFaceDetector;
+
+    // 1. Warm orange/gold event poster MUST NOT be falsely locked by Face Shield
+    let poster_rgb = synth_orange_college_poster(800, 1000);
+    let (mut poster_item, poster_dyn) =
+        make_media_item("WhatsApp Images/IMG-20270102-WA0202.jpg", &poster_rgb, None);
+    let poster_assess = evaluate_meme(&mut poster_item, &poster_dyn, 1, &config, &heuristic);
+    assert!(
+        poster_assess.face_confidence < config.face_shield_threshold,
+        "warm orange poster must not trigger Face Shield (got face_confidence={})",
+        poster_assess.face_confidence.get()
+    );
+    assert!(!poster_assess.face_shield_triggered);
+    assert!(!poster_item.has_protection_lock(ProtectionLock::FaceShieldProtected));
+    assert!(poster_assess.is_poster_or_flyer, "orange multi-band poster should classify as PosterOrFlyer");
+
+    // 2. Real WhatsApp human skin-tone portrait MUST STILL be protected by Face Shield
+    let portrait_rgb = synth_skin_portrait_oval(640, 800, false);
+    let (mut portrait_item, portrait_dyn) =
+        make_media_item("WhatsApp Images/IMG-20270102-WA0203.jpg", &portrait_rgb, None);
+    let portrait_assess = evaluate_meme(&mut portrait_item, &portrait_dyn, 1, &config, &heuristic);
+    assert!(
+        portrait_assess.face_shield_triggered,
+        "real skin-tone portrait must remain protected (face_confidence={})",
+        portrait_assess.face_confidence.get()
+    );
+    assert!(portrait_item.has_protection_lock(ProtectionLock::FaceShieldProtected));
+    assert!(!portrait_assess.is_poster_or_flyer);
+}

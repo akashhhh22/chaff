@@ -92,6 +92,7 @@ fn score_face_skin_oval(w: u32, h: u32, rgb: &[u8]) -> ConfidenceScore {
 
         let pixels = rgb.as_chunks::<3>().0;
         let stride = w as usize;
+        let mut center_neon_orange = 0u32;
         for y in 0..h {
             let row_off = (y as usize) * stride;
             for x in 0..w {
@@ -106,6 +107,10 @@ fn score_face_skin_oval(w: u32, h: u32, rgb: &[u8]) -> ConfidenceScore {
                     center_total += 1;
                     if skin {
                         center_skin += 1;
+                        // Hyper-saturated graphic orange/gold (rare in muted natural human skin).
+                        if r >= 220 && g >= 110 && b <= 65 {
+                            center_neon_orange += 1;
+                        }
                     }
                     let luma = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
                     center_luma_sum += luma;
@@ -132,6 +137,29 @@ fn score_face_skin_oval(w: u32, h: u32, rgb: &[u8]) -> ConfidenceScore {
         let center_skin_ratio = f64::from(center_skin) / f64::from(center_total);
         if center_skin_ratio < 0.08 {
             return ConfidenceScore::ZERO;
+        }
+
+        // Graphic poster/flyer guard: reject warm orange/gold/red college event posters so they
+        // are never falsely locked as family portraits (`REQ-MEME-002`).
+        let gray_px: Vec<u8> = pixels
+            .iter()
+            .map(|&[r, g, b]| {
+                (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)).round() as u8
+            })
+            .collect();
+        let gray_preview = GrayPreview {
+            width: w,
+            height: h,
+            pixels: gray_px,
+        };
+        let palette_dom = is_palette_dominant_9bit(w, h, rgb, 0.60);
+        let text_bands = count_multiband_text_strokes(&gray_preview);
+        let neon_orange_share = f64::from(center_neon_orange) / f64::from(center_skin.max(1));
+        if (palette_dom && text_bands >= 2)
+            || (palette_dom && neon_orange_share >= 0.45)
+            || text_bands >= 3
+        {
+            return ConfidenceScore::clamped(30);
         }
 
         let border_skin_ratio = if border_total > 0 {
@@ -235,6 +263,148 @@ pub struct MemeAssessment {
     pub face_shield_triggered: bool,
     pub signals: Vec<MemeSignal>,
     pub recommended_disposition: Disposition,
+    /// `true` when middle 60% looks like white/cream paper notes or a whiteboard (`REQ-MEME-001`).
+    #[serde(default)]
+    pub is_document_note: bool,
+    /// `true` when image exhibits graphic poster/flyer anatomy (palette + multi-band text strokes).
+    #[serde(default)]
+    pub is_poster_or_flyer: bool,
+}
+
+fn is_palette_dominant_9bit(w: u32, h: u32, rgb: &[u8], min_top8_frac: f64) -> bool {
+    let total_px = (w as usize) * (h as usize);
+    if total_px == 0 {
+        return false;
+    }
+    let mut bins = [0u32; 512];
+    for &[r, g, b] in rgb.as_chunks::<3>().0 {
+        let idx = (((r >> 5) as usize) << 6) | (((g >> 5) as usize) << 3) | ((b >> 5) as usize);
+        bins[idx] += 1;
+    }
+    bins.sort_unstable_by(|a, b| b.cmp(a));
+    let top8: u64 = bins[..8].iter().map(|&c| u64::from(c)).sum();
+    (top8 as f64) / (total_px as f64) >= min_top8_frac
+}
+
+/// Counts how many of the 3 horizontal bands (top, middle, bottom) contain sharp text-stroke rows.
+fn count_multiband_text_strokes(gray: &GrayPreview) -> u8 {
+    let w = gray.width as usize;
+    let h = gray.height as usize;
+    if w < 16 || h < 24 {
+        return 0;
+    }
+
+    let mut active_bands = 0u8;
+    for band in 0..3usize {
+        let y0 = (h * band) / 3;
+        let y1 = if band == 2 { h } else { (h * (band + 1)) / 3 };
+        let mut text_rows = 0usize;
+        for y in y0..y1 {
+            let row = &gray.pixels[y * w..(y + 1) * w];
+            let mut transitions = 0usize;
+            for x in 1..w {
+                if row[x].abs_diff(row[x - 1]) >= 55 {
+                    transitions += 1;
+                }
+            }
+            if transitions >= 10 {
+                text_rows += 1;
+            }
+        }
+        if text_rows >= 2 {
+            active_bands += 1;
+        }
+    }
+    active_bands
+}
+
+/// Detects study notes, whiteboards, and document pages (`REQ-MEME-001` Gate 5):
+/// - Middle 60% has `>= 52%` light low-chroma paper pixels (`luma >= 165`, `max(r,g,b) - min(r,g,b) <= 30`)
+/// - AND periodic horizontal text/handwriting strokes across multiple middle rows.
+#[must_use]
+pub fn is_document_or_note_page(rgb: &RgbPreview, gray: &GrayPreview) -> bool {
+    let w = rgb.width.min(gray.width) as usize;
+    let h = rgb.height.min(gray.height) as usize;
+    if w < 16 || h < 16 {
+        return false;
+    }
+
+    let x0 = (w * 20) / 100;
+    let x1 = (w * 80) / 100;
+    let y0 = (h * 20) / 100;
+    let y1 = (h * 80) / 100;
+    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+        return false;
+    }
+
+    let rgb_stride = rgb.width as usize;
+    let gray_stride = gray.width as usize;
+    let rgb_pixels = rgb.pixels.as_chunks::<3>().0;
+
+    let mut total_px = 0u64;
+    let mut paper_px = 0u64;
+    let mut paper_luma_sum = 0.0f64;
+
+    for y in y0..y1 {
+        let r_row = y * rgb_stride;
+        let g_row = y * gray_stride;
+        for x in x0..x1 {
+            total_px += 1;
+            let [r, g, b] = rgb_pixels[r_row + x];
+            let luma = gray.pixels[g_row + x];
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if luma >= 165 && (max_c - min_c) <= 30 {
+                paper_px += 1;
+                paper_luma_sum += f64::from(luma);
+            }
+        }
+    }
+
+    if total_px == 0 || paper_px == 0 {
+        return false;
+    }
+    if (paper_px as f64) / (total_px as f64) < 0.52 {
+        return false;
+    }
+
+    let bg_mean = paper_luma_sum / (paper_px as f64);
+    let ink_thresh = (bg_mean - 40.0).max(0.0) as u8;
+    let mid_w = x1 - x0;
+    let mut text_rows = 0usize;
+
+    for y in y0..y1 {
+        let row = &gray.pixels[y * gray_stride..y * gray_stride + gray_stride];
+        let mut ink_px = 0usize;
+        let mut runs = 0usize;
+        let mut in_ink = false;
+        for &px in &row[x0..x1] {
+            if px <= ink_thresh {
+                ink_px += 1;
+                if !in_ink {
+                    runs += 1;
+                    in_ink = true;
+                }
+            } else {
+                in_ink = false;
+            }
+        }
+        let ink_ratio = (ink_px as f64) / (mid_w as f64);
+        if runs >= 5 && (0.02..=0.45).contains(&ink_ratio) {
+            text_rows += 1;
+        }
+    }
+
+    let min_rows = (((y1 - y0) * 5) / 100).max(3);
+    text_rows >= min_rows
+}
+
+fn is_graphic_poster_or_flyer(rgb: &RgbPreview, gray: &GrayPreview, is_doc: bool) -> bool {
+    if is_doc {
+        return false;
+    }
+    is_palette_dominant_9bit(rgb.width, rgb.height, &rgb.pixels, 0.60)
+        && count_multiband_text_strokes(gray) >= 2
 }
 
 fn downscale_rgb_max_edge(image: &DynamicImage, max_edge: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -670,6 +840,7 @@ pub(crate) fn evaluate_meme_from_preview(
     }
 
     let meme_score = ConfidenceScore::clamped(points.min(100) as u8);
+    let is_document_note = is_document_or_note_page(&shared.rgb, &shared.gray);
 
     let (face_confidence, face_shield_triggered) = if config.face_shield_enabled {
         let conf = face_detector.face_confidence_from_preview(&shared.rgb, full_image);
@@ -682,7 +853,14 @@ pub(crate) fn evaluate_meme_from_preview(
         (ConfidenceScore::ZERO, false)
     };
 
-    let recommended_disposition = compute_meme_disposition(item, &signals, meme_score, config);
+    let is_poster_or_flyer =
+        !face_shield_triggered && is_graphic_poster_or_flyer(&shared.rgb, &shared.gray, is_document_note);
+
+    let recommended_disposition = if is_document_note {
+        Disposition::Keep
+    } else {
+        compute_meme_disposition(item, &signals, meme_score, config)
+    };
 
     MemeAssessment {
         media_id: item.id,
@@ -691,6 +869,8 @@ pub(crate) fn evaluate_meme_from_preview(
         face_shield_triggered,
         signals,
         recommended_disposition,
+        is_document_note,
+        is_poster_or_flyer,
     }
 }
 
@@ -750,6 +930,24 @@ pub fn evaluate_meme(
 
     let meme_score = ConfidenceScore::clamped(points.min(100) as u8);
 
+    // Document/note & poster/flyer inspection on bounded preview
+    let (is_document_note, raw_is_poster) = match (
+        gray_preview.as_ref(),
+        downscale_rgb_max_edge(img, config.preview_max_edge),
+    ) {
+        (Some(g), Some((rw, rh, rpx))) => {
+            let rgb_prev = RgbPreview {
+                width: rw,
+                height: rh,
+                pixels: rpx,
+            };
+            let is_doc = is_document_or_note_page(&rgb_prev, g);
+            let is_poster = is_graphic_poster_or_flyer(&rgb_prev, g, is_doc);
+            (is_doc, is_poster)
+        }
+        _ => (false, false),
+    };
+
     // REQ-MEME-002: Face Shield safety contract
     let (face_confidence, face_shield_triggered) = if config.face_shield_enabled {
         let conf = face_detector.face_confidence(img);
@@ -762,7 +960,13 @@ pub fn evaluate_meme(
         (ConfidenceScore::ZERO, false)
     };
 
-    let recommended_disposition = compute_meme_disposition(item, &signals, meme_score, config);
+    let is_poster_or_flyer = !face_shield_triggered && raw_is_poster;
+
+    let recommended_disposition = if is_document_note {
+        Disposition::Keep
+    } else {
+        compute_meme_disposition(item, &signals, meme_score, config)
+    };
 
     MemeAssessment {
         media_id: item.id,
@@ -771,6 +975,8 @@ pub fn evaluate_meme(
         face_shield_triggered,
         signals,
         recommended_disposition,
+        is_document_note,
+        is_poster_or_flyer,
     }
 }
 
@@ -788,8 +994,11 @@ pub(crate) fn apply_repeated_forward_boost(
         assessment.meme_score = ConfidenceScore::clamped(boosted);
     }
 
-    assessment.recommended_disposition =
-        compute_meme_disposition(item, &assessment.signals, assessment.meme_score, config);
+    assessment.recommended_disposition = if assessment.is_document_note {
+        Disposition::Keep
+    } else {
+        compute_meme_disposition(item, &assessment.signals, assessment.meme_score, config)
+    };
 }
 
 /// Records a single [`MemeAssessment`] into `plan`, honoring `config.meme_auto_purge` (`AutoPurge` vs.
@@ -800,6 +1009,9 @@ pub fn record_meme_assessment(
     assessment: &MemeAssessment,
     config: &ChaffConfig,
 ) -> Result<Disposition, ChaffError> {
+    if assessment.is_document_note {
+        return Ok(Disposition::Keep);
+    }
     let proposed =
         compute_meme_disposition(item, &assessment.signals, assessment.meme_score, config);
     if proposed == Disposition::Keep {

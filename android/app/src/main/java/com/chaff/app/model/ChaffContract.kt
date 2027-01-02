@@ -71,6 +71,7 @@ enum class SocialSubGroupFilter(val wireName: String, val displayName: String) {
     REPEATED_FORWARD("RepeatedForward", "Repeated Forward"),
     STATUS_OR_STORY_SAVE("StatusOrStorySave", "Status / Story"),
     CHAT_SCREENSHOT("ChatScreenshot", "Chat Screenshot"),
+    POSTER_OR_FLYER("PosterOrFlyer", "Posters & Flyers"),
     OTHER("Other", "Other");
 
     companion object {

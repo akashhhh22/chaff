@@ -1059,4 +1059,11 @@ class ChaffAppVerificationTest {
         assertTrue(mainSrc.contains("Test Now"))
         assertTrue(mainSrc.contains("enqueueImmediateTest"))
     }
+
+    @Test
+    fun fix_poster_or_flyer_subgroup_wire_mapping() {
+        val poster = SocialSubGroupFilter.fromWire("PosterOrFlyer")
+        assertEquals(SocialSubGroupFilter.POSTER_OR_FLYER, poster)
+        assertEquals("Posters & Flyers", poster.displayName)
+    }
 }

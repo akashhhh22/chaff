@@ -309,6 +309,10 @@ pub struct MemeAssessmentDto {
     pub face_shield_triggered: bool,
     pub signals: Vec<MemeSignal>,
     pub recommended_disposition: Disposition,
+    #[serde(default)]
+    pub is_document_note: bool,
+    #[serde(default)]
+    pub is_poster_or_flyer: bool,
 }
 
 /// FFI-safe [`IngestedRecord`] DTO safe for round-tripping through Android `org.json.JSONObject` (`REQ-AND-006`).
@@ -355,6 +359,8 @@ impl From<IngestedRecord> for IngestedRecordDto {
                 face_shield_triggered: rec.meme_assessment.face_shield_triggered,
                 signals: rec.meme_assessment.signals,
                 recommended_disposition: rec.meme_assessment.recommended_disposition,
+                is_document_note: rec.meme_assessment.is_document_note,
+                is_poster_or_flyer: rec.meme_assessment.is_poster_or_flyer,
             },
             exact_hash_computed: rec.exact_hash_computed,
         }
@@ -392,6 +398,8 @@ impl From<IngestedRecordDto> for IngestedRecord {
                 face_shield_triggered: dto.meme_assessment.face_shield_triggered,
                 signals: dto.meme_assessment.signals,
                 recommended_disposition: dto.meme_assessment.recommended_disposition,
+                is_document_note: dto.meme_assessment.is_document_note,
+                is_poster_or_flyer: dto.meme_assessment.is_poster_or_flyer,
             },
             exact_hash_computed: dto.exact_hash_computed,
         }
