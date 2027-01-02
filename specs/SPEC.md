@@ -11,7 +11,7 @@ Chaff analyzes local photo and messaging media directories, identifies disposabl
 
 ### Crate Layout & Allowed Dependencies
 - **Toolchain & Edition**: Rust `edition = "2024"`, built and verified with `cargo +stable-x86_64-pc-windows-gnu`.
-- **Release Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`.
+- **Release Profile**: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`. Android JNI uses `release-android`, which inherits these settings and overrides `panic = "unwind"` to support panic interception.
 - **`crates/chaff-core`** (strictly limited to):
   - `blake3 = { version = "1", default-features = false, features = ["std", "pure"] }`
   - `fast_image_resize = "6"`
@@ -67,7 +67,7 @@ pub trait MediaActionExecutor: Send + Sync {
   - `Camera` (`DCIM/Camera`, `Camera`)
   - `Screenshots` (`Screenshots`, `DCIM/Screenshots`, or `Screenshot_*` filename prefix)
   - `WhatsApp` (`WhatsApp Images`, `Android/media/com.whatsapp/...`)
-  - `Telegram` (`Telegram`, `Telegram Images`, `Android/media/org.telegram.messenger/...`)
+  - `Telegram` (`Telegram`, `Telegram Images`, `Android/media/org.telegram.messenger/...`). Match this package before the generic Messenger substring in social classification.
   - `Downloads` (`Download`, `Downloads`)
   - `Other` (any unclassified directory)
   - Defines deterministic survivorship priority: `Camera > Other > Downloads > Telegram > WhatsApp`.

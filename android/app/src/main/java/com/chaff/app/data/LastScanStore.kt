@@ -4,6 +4,8 @@ import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Persists the latest [DashboardSummary] atomically to `filesDir/chaff_last_scan.json`
@@ -11,7 +13,9 @@ import java.io.File
  */
 class LastScanStore(private val storeFile: File) {
 
-    fun load(): DashboardSummary? = runCatching {
+    fun load(): DashboardSummary? = synchronized(storeLock) { loadLocked() }
+
+    private fun loadLocked(): DashboardSummary? = runCatching {
         if (!storeFile.exists() || !storeFile.isFile) {
             return null
         }
@@ -23,7 +27,7 @@ class LastScanStore(private val storeFile: File) {
         ChaffContract.dashboardSummaryFromJson(summaryObj)
     }.getOrNull()
 
-    fun save(summary: DashboardSummary) {
+    fun save(summary: DashboardSummary) = synchronized(storeLock) {
         val parent = storeFile.parentFile
         if (parent != null && !parent.exists()) {
             parent.mkdirs()
@@ -37,10 +41,11 @@ class LastScanStore(private val storeFile: File) {
         val tmpFile = File(storeFile.parentFile, "${storeFile.name}.tmp")
         try {
             tmpFile.writeText(payload, Charsets.UTF_8)
-            if (!tmpFile.renameTo(storeFile)) {
-                tmpFile.copyTo(storeFile, overwrite = true)
-                tmpFile.delete()
-            }
+            Files.move(
+                tmpFile.toPath(), storeFile.toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+            )
+            Unit
         } finally {
             if (tmpFile.exists()) {
                 tmpFile.delete()
@@ -49,6 +54,7 @@ class LastScanStore(private val storeFile: File) {
     }
 
     companion object {
+        private val storeLock = Any()
         const val CURRENT_SCHEMA_VERSION = 2
     }
 }

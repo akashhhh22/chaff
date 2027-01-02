@@ -27,9 +27,16 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+
+private val scanSessions = ConcurrentHashMap<String, Mutex>()
+
+internal suspend fun <T> withScanSession(path: String, block: suspend () -> T): T =
+    scanSessions.computeIfAbsent(path) { Mutex() }.withLock { block() }
 
 data class DeltaScanResult(
     val newPhotosCount: Int,
@@ -43,7 +50,6 @@ class GalleryRepository(
     private val lastScanStore: LastScanStore,
     private val onScanMediaPaths: (Array<String>) -> Unit,
 ) {
-    private val lastScanLock = Any()
 
     private val thumbnailCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int =
@@ -56,22 +62,19 @@ class GalleryRepository(
     }
 
     suspend fun loadLastScan(): DashboardSummary? = withContext(Dispatchers.IO) {
-        synchronized(lastScanLock) { lastScanStore.load() }
+        lastScanStore.load()
     }
 
-    suspend fun saveLastScan(summary: DashboardSummary) = withContext(Dispatchers.IO) {
-        runCatching {
-            synchronized(lastScanLock) { lastScanStore.save(summary) }
-        }
-    }
-
-    /** Flushes any pending in-memory Rust ingest cache entries atomically to disk. */
-    fun flushCacheCheckpointBlocking() {
-        runCatching {
-            ChaffNative.nativeIngestChunkToCache(
-                cacheFilePath,
-                """{"entries":[],"flush_to_disk":true}""",
-            )
+    // Keep publication in the same session as persistence, including user actions.
+    suspend fun updateAfterAction(
+        transform: (DashboardSummary) -> DashboardSummary,
+        current: () -> DashboardSummary?,
+        publish: (DashboardSummary) -> Unit,
+    ) = withContext(NonCancellable) {
+        withScanSession(cacheFilePath) {
+            val updated = current()?.let(transform) ?: return@withScanSession
+            publish(updated)
+            withContext(Dispatchers.IO) { runCatching { lastScanStore.save(updated) } }
         }
     }
 
@@ -83,9 +86,9 @@ class GalleryRepository(
     suspend fun checkForNewPhotosAndUpdate(
         options: ScanOptions,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        onSummary: (DashboardSummary) -> Unit,
     ): DeltaScanResult? = withContext(Dispatchers.IO) {
-        if (!deltaMutex.tryLock()) return@withContext null
-        try {
+        withScanSession(cacheFilePath) {
             val tQueryStart = SystemClock.elapsedRealtime()
             val queryResult = queryMediaStoreEntries()
             val entries = queryResult.entries
@@ -100,7 +103,7 @@ class GalleryRepository(
             val diffResult = ChaffContract.parseDiffCacheResponseJson(diffRespJson).getOrThrow()
 
             if (diffResult.missing.isEmpty()) {
-                return@withContext DeltaScanResult(
+                return@withScanSession DeltaScanResult(
                     newPhotosCount = 0,
                     totalPhotosCount = entries.size,
                     summary = null,
@@ -124,14 +127,13 @@ class GalleryRepository(
                 chunkSize = chunkSize,
                 onProgress = {},
                 onIngestedCount = null,
+                onSummary = onSummary,
             )
             DeltaScanResult(
                 newPhotosCount = diffResult.missing.size,
                 totalPhotosCount = summary.scannedFiles,
                 summary = summary,
             )
-        } finally {
-            deltaMutex.unlock()
         }
     }
 
@@ -143,45 +145,49 @@ class GalleryRepository(
     suspend fun scanDeviceGalleryIncrementally(
         options: ScanOptions,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
-        onProgress: (ScanProgressState) -> Unit,
+        onProgress: suspend (ScanProgressState) -> Unit,
+        onSummary: (DashboardSummary) -> Unit,
         onIngestedCount: ((Int) -> Unit)? = null,
     ): DashboardSummary = withContext(Dispatchers.IO) {
-        val startedElapsedMs = SystemClock.elapsedRealtime()
-        onProgress(ScanProgressState(stage = ScanStage.QUERYING))
+        withScanSession(cacheFilePath) {
+            val startedElapsedMs = SystemClock.elapsedRealtime()
+            onProgress(ScanProgressState(stage = ScanStage.QUERYING))
 
-        currentCoroutineContext().ensureActive()
-        val tQueryStart = SystemClock.elapsedRealtime()
-        val queryResult = queryMediaStoreEntries()
-        val entries = queryResult.entries
-        val skippedUnsupportedCount = queryResult.skippedUnsupportedCount
-        val mediaStoreQueryMs = (SystemClock.elapsedRealtime() - tQueryStart).coerceAtLeast(0L)
-        currentCoroutineContext().ensureActive()
+            currentCoroutineContext().ensureActive()
+            val tQueryStart = SystemClock.elapsedRealtime()
+            val queryResult = queryMediaStoreEntries()
+            val entries = queryResult.entries
+            val skippedUnsupportedCount = queryResult.skippedUnsupportedCount
+            val mediaStoreQueryMs = (SystemClock.elapsedRealtime() - tQueryStart).coerceAtLeast(0L)
+            currentCoroutineContext().ensureActive()
 
-        val entriesJson = ChaffContract.buildEntriesJson(entries)
-        val tDiffStart = SystemClock.elapsedRealtime()
-        val diffRespJson = ChaffNative.nativeDiffCache(cacheFilePath, entriesJson)
-        val diffWallMs = (SystemClock.elapsedRealtime() - tDiffStart).coerceAtLeast(0L)
-        val diffResult = ChaffContract.parseDiffCacheResponseJson(diffRespJson).getOrThrow()
+            val entriesJson = ChaffContract.buildEntriesJson(entries)
+            val tDiffStart = SystemClock.elapsedRealtime()
+            val diffRespJson = ChaffNative.nativeDiffCache(cacheFilePath, entriesJson)
+            val diffWallMs = (SystemClock.elapsedRealtime() - tDiffStart).coerceAtLeast(0L)
+            val diffResult = ChaffContract.parseDiffCacheResponseJson(diffRespJson).getOrThrow()
 
-        val toIngest = diffResult.missing.mapNotNull { item ->
-            entries.getOrNull(item.index)?.let { entry ->
-                PendingIngestItem(entry = entry, needsExactHash = item.needsExactHash)
+            val toIngest = diffResult.missing.mapNotNull { item ->
+                entries.getOrNull(item.index)?.let { entry ->
+                    PendingIngestItem(entry = entry, needsExactHash = item.needsExactHash)
+                }
             }
+            ingestMissingAndFinalize(
+                startedElapsedMs = startedElapsedMs,
+                mediaStoreQueryMs = mediaStoreQueryMs,
+                cacheLoadMs = maxOf(diffResult.cacheLoadMs, diffWallMs),
+                entries = entries,
+                entriesJson = entriesJson,
+                skippedUnsupportedCount = skippedUnsupportedCount,
+                cachedPhotos = diffResult.cacheHits,
+                missingItems = toIngest,
+                options = options,
+                chunkSize = chunkSize,
+                onProgress = onProgress,
+                onIngestedCount = onIngestedCount,
+                onSummary = onSummary,
+            )
         }
-        ingestMissingAndFinalize(
-            startedElapsedMs = startedElapsedMs,
-            mediaStoreQueryMs = mediaStoreQueryMs,
-            cacheLoadMs = maxOf(diffResult.cacheLoadMs, diffWallMs),
-            entries = entries,
-            entriesJson = entriesJson,
-            skippedUnsupportedCount = skippedUnsupportedCount,
-            cachedPhotos = diffResult.cacheHits,
-            missingItems = toIngest,
-            options = options,
-            chunkSize = chunkSize,
-            onProgress = onProgress,
-            onIngestedCount = onIngestedCount,
-        )
     }
 
     private suspend fun ingestMissingAndFinalize(
@@ -195,7 +201,8 @@ class GalleryRepository(
         missingItems: List<PendingIngestItem>,
         options: ScanOptions,
         chunkSize: Int,
-        onProgress: (ScanProgressState) -> Unit,
+        onProgress: suspend (ScanProgressState) -> Unit,
+        onSummary: (DashboardSummary) -> Unit,
         onIngestedCount: ((Int) -> Unit)?,
     ): DashboardSummary {
         val totalPhotos = entries.size
@@ -281,7 +288,7 @@ class GalleryRepository(
             }
             completedAllChunks = true
         } finally {
-            if (!completedAllChunks && newProcessedCount > 0) {
+            if (!completedAllChunks) {
                 withContext(NonCancellable) {
                     runCatching {
                         ChaffNative.nativeIngestChunkToCache(
@@ -356,11 +363,9 @@ class GalleryRepository(
             "ChaffPerf",
             "${timings.formatLogLine(totalPhotos, cachedPhotos, newTotal)} skippedUnsupported=$skippedUnsupportedCount",
         )
-        runCatching {
-            synchronized(lastScanLock) {
-                lastScanStore.save(summary)
-            }
-        }
+        currentCoroutineContext().ensureActive()
+        runCatching { lastScanStore.save(summary) }
+        withContext(Dispatchers.Main.immediate) { onSummary(summary) }
         return summary
     }
 
@@ -502,7 +507,6 @@ class GalleryRepository(
         private const val CHECKPOINT_EVERY_CHUNKS = 6
         const val CACHE_FILENAME = "chaff_ingest_cache.v3.json"
         private const val LAST_SCAN_FILENAME = "chaff_last_scan.json"
-        private val deltaMutex = Mutex()
 
         fun fromContext(context: android.content.Context): GalleryRepository {
             val appCtx = context.applicationContext

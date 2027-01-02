@@ -16,8 +16,12 @@ const FALLBACK_PANIC_JSON: &str =
     r#"{"ok":false,"error":"fatal JNI boundary panic intercepted by chaff-ffi"}"#;
 
 fn to_jstring_safe(env: &JNIEnv<'_>, payload: &str) -> jstring {
+    if env.exception_check().unwrap_or(true) {
+        return ptr::null_mut();
+    }
     match env.new_string(payload) {
         Ok(jstr) => jstr.into_raw(),
+        Err(_) if env.exception_check().unwrap_or(true) => ptr::null_mut(),
         Err(_) => env
             .new_string(FALLBACK_PANIC_JSON)
             .map_or(ptr::null_mut(), JString::into_raw),
@@ -25,6 +29,9 @@ fn to_jstring_safe(env: &JNIEnv<'_>, payload: &str) -> jstring {
 }
 
 fn extract_input_json(env: &mut JNIEnv<'_>, input: &JString<'_>) -> Result<String, String> {
+    if env.exception_check().unwrap_or(true) {
+        return Err("pending Java exception".to_owned());
+    }
     if input.is_null() {
         return Err("null request JString passed to ChaffNative".to_owned());
     }
@@ -208,4 +215,51 @@ pub extern "system" fn Java_com_chaff_app_nativebridge_ChaffNative_nativeShrinkI
         Err(_) => FALLBACK_PANIC_JSON.to_owned(),
     };
     to_jstring_safe(&env, &json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jni::sys::{self, JNINativeInterface_};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn wave2_android_build_supports_unwinding() {
+        let manifest = include_str!("../../../Cargo.toml");
+        let profile = manifest
+            .split("[profile.release-android]")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            profile.contains("inherits = \"release\"") && profile.contains("panic = \"unwind\"")
+        );
+        let script = include_str!("../../../scripts/build-android-rust.ps1");
+        assert!(script.contains("--profile release-android"));
+        assert!(script.contains(r"release-android\libchaff_ffi.so"));
+    }
+
+    #[test]
+    fn wave2_pending_exception_disallows_fallback_allocation() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn allocate(
+            _: *mut sys::JNIEnv,
+            _: *const std::ffi::c_char,
+        ) -> jstring {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            ptr::null_mut()
+        }
+        unsafe extern "system" fn pending(_: *mut sys::JNIEnv) -> sys::jboolean {
+            (CALLS.load(Ordering::SeqCst) != 0).into()
+        }
+        // SAFETY: jni-sys 0.3 tables contain nullable function pointers and raw pointers.
+        let mut table: JNINativeInterface_ = unsafe { std::mem::zeroed() };
+        table.NewStringUTF = Some(allocate);
+        table.ExceptionCheck = Some(pending);
+        let mut raw = &table as *const _;
+        // SAFETY: the table and both callbacks outlive this thread-local mock environment.
+        let env = unsafe { JNIEnv::from_raw(&mut raw) }.unwrap();
+        assert!(to_jstring_safe(&env, "result").is_null());
+        assert!(to_jstring_safe(&env, "already pending").is_null());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
 }

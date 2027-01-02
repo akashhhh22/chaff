@@ -113,6 +113,9 @@ pub(crate) fn is_social_folder_segment(seg: &str) -> bool {
 fn detect_app_from_folders(segments: &[String]) -> Option<(SocialApp, &'static str)> {
     for (idx, seg) in segments.iter().enumerate() {
         let s = seg.as_str();
+        if s == "org.telegram.messenger" {
+            return Some((SocialApp::Telegram, "Telegram folder"));
+        }
         // Check Messenger before Facebook because package names like `com.facebook.orca` contain "facebook".
         if s.contains("messenger") || s == "com.facebook.orca" {
             return Some((SocialApp::Messenger, "Messenger folder"));
@@ -327,4 +330,15 @@ pub fn classify_social(
     is_screenshot_item: bool,
 ) -> Option<SocialClassification> {
     classify_social_with_hints(item, is_repeated_forward, is_screenshot_item, false)
+}
+
+#[test]
+fn wave2_telegram_package_precedes_messenger_substring() {
+    for (package, app) in [
+        ("org.telegram.messenger", SocialApp::Telegram),
+        ("com.facebook.orca", SocialApp::Messenger),
+        ("messenger", SocialApp::Messenger),
+    ] {
+        assert_eq!(detect_app_from_folders(&[package.into()]).unwrap().0, app);
+    }
 }

@@ -1284,6 +1284,13 @@ fn step3_ingest_chunk_to_cache_batches_disk_flushes_until_flush_true() {
         "flush_to_disk=false must defer writing chaff_ingest_cache.v3.json"
     );
 
+    let diff: FfiResponse<DiffCacheData> = serde_json::from_str(&diff_cache_json(
+        &cache_path_str,
+        &serde_json::to_string(&req1.entries).unwrap(),
+    )).unwrap();
+    assert_eq!(diff.data.unwrap().cache_hits, 1, "a concurrent diff must see dirty records");
+    assert!(!cache_path.exists());
+
     // 2. Chunk 2 with flush_to_disk = true -> both entries persisted atomically
     let req2 = IngestChunkRequest {
         entries: vec![e2.clone()],
@@ -1744,5 +1751,19 @@ fn wave1_old_poster_cap_requires_fresh_face_detection() {
     fs::write(&cache, disk.to_string()).unwrap();
     let out: FfiResponse<DiffCacheData> =
         serde_json::from_str(&diff_cache_json(cache_path, &entries.to_string())).unwrap();
+    assert_eq!(out.data.unwrap().missing.len(), 1);
+}
+
+#[test]
+fn wave2_retry_previously_over_limit_images() {
+    let dir = FfiSandbox::new("memory_skip");
+    let cache = dir.path().join("cache.json");
+    let entries = serde_json::json!([{"path":"photo.jpg","size_bytes":123,
+        "modified_epoch_secs":100,"content_uri":"content://a",
+        "reason":"Memory limit exceeded"}]);
+    let disk = serde_json::json!({"schema_version":4,"entries":[],"skipped":entries});
+    fs::write(&cache, disk.to_string()).unwrap();
+    let out: FfiResponse<DiffCacheData> =
+        serde_json::from_str(&diff_cache_json(cache.to_str().unwrap(), &entries.to_string())).unwrap();
     assert_eq!(out.data.unwrap().missing.len(), 1);
 }

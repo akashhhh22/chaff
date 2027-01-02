@@ -78,7 +78,7 @@ flowchart LR
 - Ghost Diet requires structured `items` with the reviewed path, locks, size and modification time. Reject bare paths and missing safety fields. After Android write consent, verify the current generation and candidate. Rust skips locked targets and checks regular-file identity, size and mtime before processing and before atomic replacement.
 
 ### `REQ-AND-005` — Panic-Safe FFI Envelope (`FfiResponse<T>`)
-1. Unwinding a Rust panic across `extern "system"` into the Android ART/JVM runtime is Undefined Behavior.
+1. Unwinding a Rust panic across `extern "system"` into the Android ART/JVM runtime is Undefined Behavior. Build the Android library with `--profile release-android` so Rust can intercept panics. If a Java exception is pending, return null without allocating another JNI string or clearing the exception.
 2. Every JNI entrypoint and contract boundary MUST execute inside `std::panic::catch_unwind(AssertUnwindSafe(|| ...))` and perform zero `.unwrap()`/`.expect()` on untrusted inputs (including null `JString` pointers, malformed UTF-8, invalid JSON, out-of-range thresholds, or unreadable media files).
 3. Every call returns a UTF-8 JSON `FfiResponse<T>` envelope:
    - **Success**:
@@ -93,7 +93,7 @@ flowchart LR
 ### `REQ-AND-006` — Live Scan Progress Meter, Chunked Ingestion & Incremental Cache
 1. **Two-Stage Chunked JNI Pipeline (`nativeIngestChunk` + `nativeFinalizePlan`)**:
    - Large mobile galleries (2,000–20,000+ photos) MUST NOT block the UI behind an opaque single-call spinner.
-   - `nativeIngestChunk(requestJson)` ingests small batches (~32–40 `MediaStore` entries per chunk) on a bounded `rayon` worker pool (`min(4, available_parallelism)` threads) with strict `image::Limits` (`max_image_width = 16384`, `max_image_height = 16384`, `max_alloc = 128 MiB`), extracting EXIF, `PerceptualHash`, `QualityScore`, `LumaStats`, flat-UI ratio, and meme/face signals, immediately dropping decoded frames, and returning serializable `IngestedRecord`s + `ScanWarning`s.
+   - `nativeIngestChunk(requestJson)` ingests small batches (~32–40 `MediaStore` entries per chunk) on a bounded `rayon` worker pool (`min(4, available_parallelism)` threads) with strict `image::Limits` (`max_image_width = 16384`, `max_image_height = 16384`, `max_alloc = 256 MiB`), extracting EXIF, `PerceptualHash`, `QualityScore`, `LumaStats`, flat-UI ratio, and meme/face signals, immediately dropping decoded frames, and returning serializable `IngestedRecord`s + `ScanWarning`s.
    - **Size-Gated `blake3` Optimization (`needs_exact_hash: bool`)**: Because two files of unequal byte size can never be byte-for-byte identical, callers pass `needs_exact_hash = true` ONLY when an entry's `size_bytes` occurs more than once in the gallery. When `needs_exact_hash == false`, `chaff-core` streams EXIF and image decode without full-file `blake3` hashing and assigns a unique per-file metadata sentinel digest (`exact_hash_computed = false`).
    - `nativeFinalizePlan(requestJson)` accepts the combined `Vec<IngestedRecord>` (cached + newly ingested) and `Vec<ScanWarning>`, running the deterministic 6-stage Chaff planner in `< 50 ms` and returning the exact same `ScanGalleryData` (`ScanResponseDto`) as single-shot `nativeScanGallery`.
 2. **JSON FFI 64-Bit Integer-Safety Invariant**:
@@ -102,6 +102,8 @@ flowchart LR
 3. **Equivalence Invariant**:
    - Partitioning any gallery into arbitrary chunks for `ingest_chunk_json` followed by `finalize_plan_json` MUST produce the exact same `ActionPlan` and `ScanGalleryData` as single-shot `scan_gallery_json`.
 4. **Rust-Owned Incremental On-Device Cache (`cache_path`, e.g., `filesDir/chaff_ingest_cache.v3.json`, `schema_version = 4` with clean `v3` fallback)**:
+   - Stream exact BLAKE3 hashes. Allow one large decode at a time across ingestion workers (encoded size >=16 MiB or decoded size >=32 MiB), holding the permit until the frame is released. Retry legacy cache skips caused by the old allocation limit.
+   - Serialize complete service, worker and observer sessions by cache path. Diff must preserve dirty Rust slots. All `LastScanStore` instances share a process lock. Publish post-Trash and post-Diet summaries through `ScanForegroundService.publishSummary` in the same session as persistence.
    - Rust (`crates/chaff-ffi`) owns reading, merging, pruning, and atomically checkpointing the incremental ingestion cache directly at `cache_path` passed by Kotlin. Kotlin MUST NOT load or pass multi-megabyte cached `IngestedRecord` JSON strings through `org.json.JSONObject`.
    - Cache v4 stores `face_heuristic_version = 2`. Re-ingest older records with confidence 30 because the prior poster rule could cap patterned portraits at that score.
    - Records unchanged unreadable/unsupported files (`ScanWarning`) inside `skipped: Vec<SkippedCacheEntry>` (`path`, `size_bytes`, `modified_epoch_secs`, `reason`) so repeat scans treat them as cache hits instead of re-decoding them.
@@ -118,7 +120,7 @@ flowchart LR
    - Publishes `ScanProgressState` and latest `DashboardSummary` via a shared `StateFlow` so `MainActivity` reconnects immediately when reopened.
    - Posts an ongoing progress notification (`Scanned X / Y photos` + `Cancel` action) and a completion notification.
 3. **Android 15+ Timeout Safety (`onTimeout`)**:
-   - Overrides `onTimeout(startId: Int, fgsType: Int)` to cancel active work, flush the Rust cache checkpoint atomically, stop foreground mode, and call `stopSelf(startId)` cleanly without crashing.
+   - Overrides `onTimeout(startId: Int, fgsType: Int)` to invalidate the scan generation, cancel active work, stop foreground mode and call `stopSelf()` immediately. Checkpoint interrupted chunks on the IO dispatcher without blocking the main thread. Only the current generation may update progress, post notifications or finish the service.
 4. **Samsung One UI Battery Guidance**:
    - Provides a subtle, non-intrusive, dismissible tip card linking to standard `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` (never restricted `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) so Samsung users can manually select **Battery → Unrestricted**.
 
@@ -127,6 +129,7 @@ flowchart LR
 2. `IncrementalScanWorker` is **opt-in (OFF by default)** and scheduled strictly with:
    - `addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)`
    - `setRequiresBatteryNotLow(true)` (background scheduled runs only; manual `"Test Now"` runs execute immediately with `Constraints.NONE` so they work even with Battery Saver ON).
+   - Append the next trigger only after successful scheduled work. Preserve WorkManager backoff on retry and propagate cancellation. On permission restoration, rearm enabled auto-fetch with `KEEP` to preserve existing work.
 3. Execution calls `nativeDiffCache` via `GalleryRepository.scanDeviceGalleryIncrementally`, ingests ONLY newly added/modified photos, updates `chaff_last_scan.json`, immediately publishes the updated `DashboardSummary` via `ScanForegroundService.publishSummary(summary)`, and emits the new `AutoFetchStatus` (including exact `lastNewPhotosCount` and `lastTotalPhotosCount`, e.g., `"Last auto-fetch: just now · +1 new photo (total 9,111)"`) via `AutoFetchScheduler.statusFlow`.
 4. **Live Foreground Detection on Samsung One UI**: While Auto-Fetch is ON and Chaff is alive, `MainActivity` registers a debounced (~1.5s) `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` `ContentObserver` AND executes a fast delta-only check (`nativeDiffCache` → ingest & finalize ONLY if `newCount > 0`) on `Lifecycle.Event.ON_RESUME`, so taking a screenshot or receiving a photo updates the UI immediately regardless of Battery Saver state.
 5. **Never deletes anything automatically**; posts a quiet summary notification ONLY when newly detected clutter exceeds the user-configured threshold (default `50 MB`) and `POST_NOTIFICATIONS` is granted.

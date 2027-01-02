@@ -1,6 +1,13 @@
 package com.chaff.app
 
 import com.chaff.app.data.LastScanStore
+import com.chaff.app.data.withScanSession
+import com.chaff.app.service.ScanGeneration
+import com.chaff.app.worker.runAutoFetch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import com.chaff.app.model.ActionCandidate
 import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
@@ -26,6 +33,121 @@ import java.io.File
 import java.nio.file.Files
 
 class ChaffAppVerificationTest {
+    @Test
+    fun wave2SessionsExcludeSamePathAndReleaseOnCancellation() = runBlocking {
+        val order = mutableListOf<String>()
+        withScanSession("a") {
+            val cancelled = launch(start = CoroutineStart.UNDISPATCHED) {
+                withScanSession("a") { order.add("cancelled") }
+            }
+            cancelled.cancel()
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                withScanSession("a") { order.add("next") }
+            }
+            withScanSession("b") { order.add("independent") }
+            assertEquals(listOf("independent"), order)
+        }
+        kotlinx.coroutines.yield()
+        assertEquals(listOf("independent", "next"), order)
+    }
+
+    @Test
+    fun wave2GenerationsInvalidateBeforeRestart() {
+        val scans = ScanGeneration()
+        val old = scans.start()
+        scans.invalidate()
+        assertFalse(scans.isCurrent(old))
+        val next = scans.start()
+        assertTrue(next > old)
+        assertFalse(scans.isCurrent(old))
+        assertTrue(scans.isCurrent(next))
+    }
+
+    @Test
+    fun wave2OnlySuccessfulWorkerRearms() = runBlocking {
+        var scheduled = 0
+        var failures = 0
+        suspend fun run(block: suspend () -> Unit) = runAutoFetch(
+            work = block, onError = { failures++ }, rearm = { scheduled++ },
+        )
+        assertEquals(androidx.work.ListenableWorker.Result.retry(), run { error("IO") })
+        assertEquals(0, scheduled)
+        try {
+            run { throw CancellationException() }
+            throw AssertionError("cancelled worker returned a result")
+        } catch (_: CancellationException) {
+            assertEquals(1, failures)
+            assertEquals(0, scheduled)
+        }
+        assertEquals(androidx.work.ListenableWorker.Result.success(), run {})
+        assertEquals(1, scheduled)
+    }
+
+    private fun source(path: String) = listOf("src", "app/src")
+        .map { File("$it/main/java/com/chaff/app/$path.kt") }.first { it.exists() }.readText()
+
+    @Test
+    fun wave2IndependentStoresCanReadAndWriteTheSameSummary() {
+        val dir = Files.createTempDirectory("chaff_store_race").toFile()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            val file = File(dir, "summary.json")
+            val sample = DashboardSummary("initial", 1, 0, 0, 0L, 0, emptyMap())
+            LastScanStore(file).save(sample)
+            val start = java.util.concurrent.CyclicBarrier(4)
+            val tasks = List(4) { writer ->
+                pool.submit {
+                    val store = LastScanStore(file)
+                    start.await()
+                    repeat(20) {
+                        store.save(sample.copy(runId = "$writer-$it"))
+                        assertEquals(1, store.load()?.scannedFiles)
+                    }
+                }
+            }
+            tasks.forEach { it.get() }
+        } finally {
+            pool.shutdownNow()
+            pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun wave2ScanAndDeltaSharePathLock() {
+        val repo = source("data/GalleryRepository")
+        for (method in listOf("checkForNewPhotosAndUpdate", "scanDeviceGalleryIncrementally")) {
+            assertTrue(method, repo.substringAfter("fun $method(").substringBefore("private suspend fun")
+                .substringBefore("queryMediaStoreEntries()").contains("withScanSession"))
+        }
+    }
+
+    @Test
+    fun wave2TrashAndDietPublishUpdatedSummary() {
+        val actions = source("MainActivity").substringAfter("val moved = pendingTrashUris")
+        assertTrue(actions.contains("ScanForegroundService.publishSummary(updatedSummary)"))
+        assertTrue(actions.substringAfter("shrinkRes.onSuccess")
+            .contains("ScanForegroundService.publishSummary(updatedSummary)"))
+    }
+
+    @Test
+    fun wave2CancelledJobCannotFinishAnotherScan() {
+        val service = source("service/ScanForegroundService")
+        assertTrue(service.contains("isCurrent(generation)"))
+        assertTrue(service.substringAfter("finally {").substringBefore("private fun")
+            .contains("isCurrent(generation)"))
+    }
+
+    @Test
+    fun wave2WorkerDoesNotReplaceRetryOrSwallowCancellation() {
+        val worker = source("worker/IncrementalScanWorker")
+        assertFalse(worker.substringAfter("Result.retry()").substringBefore("private fun")
+            .contains("finally"))
+        assertTrue(worker.contains("catch (ce: CancellationException)"))
+        assertTrue(worker.contains("ExistingWorkPolicy.KEEP"))
+        assertTrue(source("MainActivity").contains("AutoFetchScheduler.scheduleNext(context)"))
+    }
+
     @Test
     fun wave1BurstConfirmationUsesCurrentWinnerLocksAndGeneration() {
         val raw = """{"ok":true,"data":{"report":{},"burst_groups":[{
@@ -955,8 +1077,8 @@ class ChaffAppVerificationTest {
             serviceSrc.contains("override fun onTimeout(startId: Int, fgsType: Int)"),
         )
         assertTrue(
-            "onTimeout must flush the Rust cache checkpoint and call stopSelf(startId)",
-            serviceSrc.contains("flushCacheCheckpointBlocking()") && serviceSrc.contains("stopSelf(startId)"),
+            "Timeout must stop promptly without synchronous JNI checkpointing",
+            !serviceSrc.contains("flushCacheCheckpointBlocking()") && serviceSrc.contains("stopSelf()"),
         )
         assertTrue(
             "ScanForegroundService must expose shared StateFlow for seamless UI reconnect",

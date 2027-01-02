@@ -111,6 +111,7 @@ import com.chaff.app.worker.AutoFetchScheduler
 import com.chaff.app.worker.AutoFetchStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -235,10 +236,11 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         if (ScanForegroundService.uiState.value.isScanning) return
         scope.launch {
             try {
-                val delta = repository.checkForNewPhotosAndUpdate(latestOptions) ?: return@launch
+                val delta = repository.checkForNewPhotosAndUpdate(latestOptions) {
+                    ScanForegroundService.publishSummary(it)
+                } ?: return@launch
                 val updated = delta.summary
                 if (delta.newPhotosCount > 0 && updated != null) {
-                    ScanForegroundService.publishSummary(updated)
                     AutoFetchScheduler.recordRun(
                         context = context,
                         runEpochSecs = System.currentTimeMillis() / 1000L,
@@ -264,6 +266,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 val grantedNow = hasGalleryPermission(context)
                 permissionGranted = grantedNow
                 if (autoFetchEnabled && grantedNow) {
+                    AutoFetchScheduler.scheduleNext(context)
                     runForegroundDeltaCheck()
                 }
             }
@@ -333,6 +336,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
     ) { granted ->
         permissionGranted = granted || hasGalleryPermission(context)
         if (permissionGranted) {
+            if (autoFetchEnabled) AutoFetchScheduler.scheduleNext(context)
             triggerGalleryScan()
         } else {
             scope.launch {
@@ -351,45 +355,45 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         isApplyingAction = false
         if (result.resultCode == Activity.RESULT_OK && moved.isNotEmpty()) {
             val movedUris = moved.map { it.first }.toSet()
-            val updatedSummary = summary?.let { prev ->
-                val removedPlanBytes = prev.byBucket.values
-                    .flatten()
-                    .filter { it.contentUri in movedUris }
-                    .sumOf { it.reclaimableBytes }
-                val updatedMap = prev.byBucket.mapValues { (_, list) ->
-                    list.filterNot { it.contentUri in movedUris }
-                }
-                val updatedSocial = prev.socialItems.filterNot { it.contentUri in movedUris }
-                val updatedBursts = prev.burstGroups.mapNotNull { group ->
-                    val remaining = group.frames.filterNot { it.contentUri in movedUris }
-                    if (remaining.size < 2) {
-                        null
-                    } else {
-                        group.copy(frames = remaining)
-                    }
-                }
-                val updatedDups = prev.duplicateGroups.mapNotNull { group ->
-                    val remainingCopies = group.copies.filterNot { it.contentUri in movedUris }
-                    if (remainingCopies.isEmpty()) {
-                        null
-                    } else {
-                        group.copy(copies = remainingCopies)
-                    }
-                }
-                prev.copy(
-                    totalReclaimableBytes = (prev.totalReclaimableBytes - removedPlanBytes).coerceAtLeast(0L),
-                    byBucket = updatedMap,
-                    socialItems = updatedSocial,
-                    burstGroups = updatedBursts,
-                    duplicateGroups = updatedDups,
-                )
-            }
             val reclaimed = moved.sumOf { it.second }
-            summary = updatedSummary
-            if (updatedSummary != null) {
-                scope.launch {
-                    repository.saveLastScan(updatedSummary)
-                }
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                repository.updateAfterAction(
+                    current = { ScanForegroundService.uiState.value.latestSummary ?: summary },
+                    publish = { updatedSummary -> ScanForegroundService.publishSummary(updatedSummary) },
+                    transform = { prev ->
+                        val removedPlanBytes = prev.byBucket.values
+                            .flatten()
+                            .filter { it.contentUri in movedUris }
+                            .sumOf { it.reclaimableBytes }
+                        val updatedMap = prev.byBucket.mapValues { (_, list) ->
+                            list.filterNot { it.contentUri in movedUris }
+                        }
+                        val updatedSocial = prev.socialItems.filterNot { it.contentUri in movedUris }
+                        val updatedBursts = prev.burstGroups.mapNotNull { group ->
+                            val remaining = group.frames.filterNot { it.contentUri in movedUris }
+                            if (remaining.size < 2) {
+                                null
+                            } else {
+                                group.copy(frames = remaining)
+                            }
+                        }
+                        val updatedDups = prev.duplicateGroups.mapNotNull { group ->
+                            val remainingCopies = group.copies.filterNot { it.contentUri in movedUris }
+                            if (group.winner.contentUri in movedUris || remainingCopies.isEmpty()) {
+                                null
+                            } else {
+                                group.copy(copies = remainingCopies)
+                            }
+                        }
+                        prev.copy(
+                            totalReclaimableBytes = (prev.totalReclaimableBytes - removedPlanBytes).coerceAtLeast(0L),
+                            byBucket = updatedMap,
+                            socialItems = updatedSocial,
+                            burstGroups = updatedBursts,
+                            duplicateGroups = updatedDups,
+                        )
+                    },
+                )
             }
             activeBucket = null
             selectedUris = emptySet()
@@ -418,25 +422,22 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 selectedUris = emptySet()
                 shrinkRes.onSuccess { outcome ->
                     val targetUris = targets.map { it.contentUri }.toSet()
-                    val removedReclaimable = targets.sumOf { it.reclaimableBytes }
-                    val updatedSummary = summary?.let { prev ->
-                        val updatedMap = prev.byBucket.mapValues { (bucket, list) ->
-                            if (bucket.isGhostDiet) {
-                                list.filterNot { it.contentUri in targetUris }
-                            } else {
-                                list
-                            }
-                        }
-                        prev.copy(
-                            totalReclaimableBytes = (prev.totalReclaimableBytes - removedReclaimable)
-                                .coerceAtLeast(0L),
-                            byBucket = updatedMap,
-                        )
-                    }
-                    summary = updatedSummary
-                    if (updatedSummary != null) {
-                        repository.saveLastScan(updatedSummary)
-                    }
+                    repository.updateAfterAction(
+                        current = { ScanForegroundService.uiState.value.latestSummary ?: summary },
+                        publish = { updatedSummary -> ScanForegroundService.publishSummary(updatedSummary) },
+                        transform = { prev ->
+                            val removed = prev.byBucket[SmartBucket.GHOST_DIET].orEmpty()
+                                .filter { it.contentUri in targetUris }
+                                .sumOf { it.reclaimableBytes }
+                            prev.copy(
+                                totalReclaimableBytes = (prev.totalReclaimableBytes - removed).coerceAtLeast(0L),
+                                byBucket = prev.byBucket.mapValues { (bucket, list) ->
+                                    if (bucket.isGhostDiet) list.filterNot { it.contentUri in targetUris }
+                                    else list
+                                },
+                            )
+                        },
+                    )
                     snackbarHostState.showSnackbar(
                         "Ghost Diet compacted ${outcome.shrunkCount} photos, saving ${
                             ChaffContract.formatBytes(outcome.totalSavedBytes)

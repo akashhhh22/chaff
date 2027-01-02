@@ -138,6 +138,10 @@ fn load_state_from_disk(path: &Path) -> (CacheMap, SkippedMap) {
     }
     let mut skipped = HashMap::with_capacity(parsed.skipped.len());
     for entry in parsed.skipped {
+        // The old 128 MiB decoder rejected ordinary 50 MP camera frames.
+        if entry.reason == "Memory limit exceeded" {
+            continue;
+        }
         skipped.insert(entry.key(), entry);
     }
     (map, skipped)
@@ -183,14 +187,27 @@ fn save_map_atomic(path: &Path, map: &CacheMap, skipped: &SkippedMap) -> Result<
     Ok(started.elapsed().as_millis() as u64)
 }
 
-/// Reloads `path` from disk into the in-memory registry and returns `(cache_load_ms, diff_hits, missing)`.
+/// Refreshes clean slots from disk, preserving uncheckpointed chunks, and returns `(cache_load_ms, diff_hits, missing)`.
 /// Both valid cached records and unchanged unreadable/unsupported `skipped` entries count as hits.
 pub fn load_and_diff(
     path: &Path,
     entries: &[AndroidMediaEntry],
 ) -> (u64, usize, Vec<(usize, bool)>) {
     let started = Instant::now();
-    let (map, skipped) = load_state_from_disk(path);
+    let mut guard = global_cache_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let slot = guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| CacheSlot {
+            map: HashMap::new(),
+            skipped: HashMap::new(),
+            dirty: false,
+        });
+    if !slot.dirty {
+        (slot.map, slot.skipped) = load_state_from_disk(path);
+    }
+    let (map, skipped) = (&slot.map, &slot.skipped);
     let load_ms = started.elapsed().as_millis() as u64;
 
     let mut size_counts: HashMap<u64, usize> = HashMap::with_capacity(entries.len());
@@ -220,18 +237,6 @@ pub fn load_and_diff(
             }
         }
     }
-
-    let mut guard = global_cache_registry()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    guard.insert(
-        path.to_path_buf(),
-        CacheSlot {
-            map,
-            skipped,
-            dirty: false,
-        },
-    );
 
     (load_ms, hits, missing)
 }

@@ -15,6 +15,7 @@ import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.ListenableWorker.Result as WorkResult
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -25,12 +26,28 @@ import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.ScanOptions
 import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.service.ScanForegroundService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.text.NumberFormat
 import java.time.Duration
 import java.util.Locale
+
+internal suspend fun runAutoFetch(
+    work: suspend () -> Unit,
+    onError: (Exception) -> Unit,
+    rearm: () -> Unit,
+): WorkResult = try {
+    work()
+    rearm()
+    WorkResult.success()
+} catch (ce: CancellationException) {
+    throw ce
+} catch (err: Exception) {
+    onError(err)
+    WorkResult.retry()
+}
 
 /**
  * Opt-in background worker triggered by `MediaStore` content URI changes when battery is not low.
@@ -58,60 +75,53 @@ class IncrementalScanWorker(
             )
             return Result.success()
         }
-        if (ScanForegroundService.uiState.value.isScanning) {
-            if (AutoFetchScheduler.isEnabled(ctx)) {
-                AutoFetchScheduler.scheduleNext(ctx)
-            }
-            return Result.success()
-        }
-
-        val repository = GalleryRepository.fromContext(ctx)
-        val previousBytes = repository.loadLastScan()?.totalReclaimableBytes ?: 0L
-        val options = AutoFetchScheduler.loadScanOptions(ctx)
         var ingestedNewCount = 0
-
-        return try {
-            val updated = repository.scanDeviceGalleryIncrementally(
-                options = options,
-                onProgress = {},
-                onIngestedCount = { ingestedNewCount = it },
-            )
-            val nowSecs = System.currentTimeMillis() / 1000L
-            ScanForegroundService.publishSummary(updated)
-            AutoFetchScheduler.recordRun(
-                context = ctx,
-                runEpochSecs = nowSecs,
-                newPhotosCount = ingestedNewCount,
-                totalPhotosCount = updated.scannedFiles,
-                summary = "${updated.scannedFiles} scanned · ${
-                    ChaffContract.formatBytes(updated.totalReclaimableBytes)
-                } reclaimable",
-            )
-            val thresholdMb = AutoFetchScheduler.getNotifyThresholdMb(ctx)
-            if (AutoFetchScheduler.shouldNotifyNewClutter(
-                    previousBytes = previousBytes,
-                    currentBytes = updated.totalReclaimableBytes,
-                    thresholdMb = thresholdMb,
+        return runAutoFetch(
+            work = {
+                val repository = GalleryRepository.fromContext(ctx)
+                val previousBytes = repository.loadLastScan()?.totalReclaimableBytes ?: 0L
+                val options = AutoFetchScheduler.loadScanOptions(ctx)
+                val updated = repository.scanDeviceGalleryIncrementally(
+                    options = options,
+                    onProgress = {},
+                    onSummary = { ScanForegroundService.publishSummary(it) },
+                    onIngestedCount = { ingestedNewCount = it },
                 )
-            ) {
-                val deltaBytes = (updated.totalReclaimableBytes - previousBytes).coerceAtLeast(0L)
-                postQuietClutterNotification(ctx, deltaBytes, updated.totalReclaimableBytes)
-            }
-            Result.success()
-        } catch (err: Throwable) {
-            repository.flushCacheCheckpointBlocking()
-            AutoFetchScheduler.recordRun(
-                context = ctx,
-                runEpochSecs = System.currentTimeMillis() / 1000L,
-                newPhotosCount = ingestedNewCount,
-                summary = err.message ?: "Auto-fetch failed",
-            )
-            Result.retry()
-        } finally {
-            if (!isManualTest && AutoFetchScheduler.isEnabled(ctx)) {
-                AutoFetchScheduler.scheduleNext(ctx)
-            }
-        }
+                val nowSecs = System.currentTimeMillis() / 1000L
+                AutoFetchScheduler.recordRun(
+                    context = ctx,
+                    runEpochSecs = nowSecs,
+                    newPhotosCount = ingestedNewCount,
+                    totalPhotosCount = updated.scannedFiles,
+                    summary = "${updated.scannedFiles} scanned · ${
+                        ChaffContract.formatBytes(updated.totalReclaimableBytes)
+                    } reclaimable",
+                )
+                val thresholdMb = AutoFetchScheduler.getNotifyThresholdMb(ctx)
+                if (AutoFetchScheduler.shouldNotifyNewClutter(
+                        previousBytes = previousBytes,
+                        currentBytes = updated.totalReclaimableBytes,
+                        thresholdMb = thresholdMb,
+                    )
+                ) {
+                    val deltaBytes = (updated.totalReclaimableBytes - previousBytes).coerceAtLeast(0L)
+                    postQuietClutterNotification(ctx, deltaBytes, updated.totalReclaimableBytes)
+                }
+            },
+            onError = { err ->
+                AutoFetchScheduler.recordRun(
+                    context = ctx,
+                    runEpochSecs = System.currentTimeMillis() / 1000L,
+                    newPhotosCount = ingestedNewCount,
+                    summary = err.message ?: "Auto-fetch failed",
+                )
+            },
+            rearm = {
+                if (!isManualTest && AutoFetchScheduler.isEnabled(ctx)) {
+                    AutoFetchScheduler.scheduleNext(ctx, afterSuccess = true)
+                }
+            },
+        )
     }
 
     private fun hasReadMediaPermission(context: Context): Boolean {
@@ -369,13 +379,13 @@ object AutoFetchScheduler {
         )
     }
 
-    fun scheduleNext(context: Context) {
+    fun scheduleNext(context: Context, afterSuccess: Boolean = false) {
         val request = OneTimeWorkRequestBuilder<IncrementalScanWorker>()
             .setConstraints(buildConstraints())
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
             UNIQUE_WORK_NAME,
-            ExistingWorkPolicy.REPLACE,
+            if (afterSuccess) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
             request,
         )
     }

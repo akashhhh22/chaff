@@ -69,12 +69,12 @@ $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page
 
 Push-Location $RepoRoot
 try {
-    & cargo +stable-x86_64-pc-windows-gnu build -p chaff-ffi --target aarch64-linux-android --release
+    & cargo +stable-x86_64-pc-windows-gnu build -p chaff-ffi --target aarch64-linux-android --profile release-android
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build for aarch64-linux-android failed with exit code $LASTEXITCODE"
     }
 
-    $BuiltSo = Join-Path $RepoRoot "target\aarch64-linux-android\release\libchaff_ffi.so"
+    $BuiltSo = Join-Path $RepoRoot "target\aarch64-linux-android\release-android\libchaff_ffi.so"
     if (-not (Test-Path $BuiltSo)) {
         throw "Expected shared library missing at $BuiltSo"
     }

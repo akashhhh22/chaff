@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use image::{DynamicImage, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +19,10 @@ use crate::cluster::{
 use crate::config::ChaffConfig;
 use crate::diet::plan_diet_candidates;
 use crate::error::ChaffError;
-use crate::exif::{parse_camera_exif_from_bytes, parse_camera_exif_from_reader};
+use crate::exif::parse_camera_exif_from_reader;
 use crate::hash::{
     compute_perceptual_hash_from_gray, downscale_shared_preview, hash_bytes_blake3,
+    hash_reader_blake3,
 };
 use crate::meme::{
     FaceDetector, MemeAssessment, MemeSignal, apply_repeated_forward_boost,
@@ -40,7 +41,8 @@ use crate::social::{SocialClassification, classify_social_with_hints};
 const TRASH_DIR_NAME: &str = ".chaff-trash";
 const MAX_INGEST_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
-const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+static LARGE_DECODE: Mutex<()> = Mutex::new(());
 
 fn bounded_ingest_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
@@ -283,74 +285,43 @@ fn ingest_entry(
             .map_or(0, |d| d.as_secs())
     });
 
-    let (effective_size, id, blake3_hash, exif, dyn_img, exact_hash_computed, io_exif, decode) =
-        if entry.needs_exact_hash {
-            let raw_bytes = fs::read(path).map_err(|e| warn(e.to_string()))?;
-            let actual_size = raw_bytes.len() as u64;
-            if actual_size == 0 {
-                return Err(warn("file is empty (0 bytes)".to_owned()));
-            }
-            let eff_size = if entry.size_bytes.is_some() {
-                byte_size
-            } else {
-                actual_size
-            };
-            let item_id = MediaId::from_path_and_size(path, eff_size);
-            let digest = hash_bytes_blake3(&raw_bytes);
-            let parsed_exif = parse_camera_exif_from_bytes(&raw_bytes);
-            let io_dur = t_io.elapsed();
+    let id = MediaId::from_path_and_size(path, byte_size);
+    let mut file = BufReader::new(File::open(path).map_err(|e| warn(e.to_string()))?);
+    let exact_hash_computed = entry.needs_exact_hash;
+    let blake3_hash = if exact_hash_computed {
+        let digest = hash_reader_blake3(&mut file).map_err(|e| warn(e.to_string()))?;
+        file.rewind().map_err(|e| warn(e.to_string()))?;
+        digest
+    } else {
+        unique_size_sentinel_hash(id, byte_size, path)
+    };
+    let exif = parse_camera_exif_from_reader(&mut file);
+    file.rewind().map_err(|e| warn(e.to_string()))?;
+    let io_exif = t_io.elapsed();
 
-            let t_decode = Instant::now();
-            let mut reader = ImageReader::new(Cursor::new(&raw_bytes))
-                .with_guessed_format()
-                .map_err(|e| warn(e.to_string()))?;
-            reader.limits(safe_image_limits());
-            let decoded = reader.decode().map_err(|e| warn(e.to_string()))?;
-            let decode_dur = t_decode.elapsed();
-            drop(raw_bytes);
-            (
-                eff_size,
-                item_id,
-                digest,
-                parsed_exif,
-                decoded,
-                true,
-                io_dur,
-                decode_dur,
-            )
-        } else {
-            let eff_size = if entry.size_bytes.is_some() {
-                byte_size
-            } else {
-                disk_len
-            };
-            let item_id = MediaId::from_path_and_size(path, eff_size);
-            let parsed_exif = File::open(path).ok().and_then(|file| {
-                let mut exif_reader = BufReader::new(file);
-                parse_camera_exif_from_reader(&mut exif_reader)
-            });
-            let sentinel = unique_size_sentinel_hash(item_id, eff_size, path);
-            let io_dur = t_io.elapsed();
-
-            let t_decode = Instant::now();
-            let decode_file = File::open(path).map_err(|e| warn(e.to_string()))?;
-            let mut reader = ImageReader::new(BufReader::new(decode_file))
-                .with_guessed_format()
-                .map_err(|e| warn(e.to_string()))?;
-            reader.limits(safe_image_limits());
-            let decoded = reader.decode().map_err(|e| warn(e.to_string()))?;
-            let decode_dur = t_decode.elapsed();
-            (
-                eff_size,
-                item_id,
-                sentinel,
-                parsed_exif,
-                decoded,
-                false,
-                io_dur,
-                decode_dur,
-            )
-        };
+    let t_decode = Instant::now();
+    // Some codecs buffer compressed data during construction. Gate large inputs early,
+    // then use the actual output size for highly compressed high-resolution frames.
+    let acquire = || LARGE_DECODE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut permit = (disk_len >= 16 * 1024 * 1024).then(acquire);
+    let mut reader = ImageReader::new(file)
+        .with_guessed_format()
+        .map_err(|e| warn(e.to_string()))?;
+    let mut limits = safe_image_limits();
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|e| warn(e.to_string()))?;
+    let frame_bytes = decoder.total_bytes();
+    limits
+        .reserve(frame_bytes)
+        .map_err(|e| warn(format!("256 MiB frame cap: {e}")))?;
+    decoder
+        .set_limits(limits)
+        .map_err(|e| warn(e.to_string()))?;
+    if frame_bytes >= 32 * 1024 * 1024 && permit.is_none() {
+        permit = Some(acquire());
+    }
+    let dyn_img = DynamicImage::from_decoder(decoder).map_err(|e| warn(e.to_string()))?;
+    let decode = t_decode.elapsed();
 
     let (w, h) = (dyn_img.width(), dyn_img.height());
     if w == 0 || h == 0 {
@@ -371,7 +342,7 @@ fn ingest_entry(
     let mut probe_item = MediaItem::new(
         id,
         path.to_path_buf(),
-        effective_size,
+        byte_size,
         modified_at_unix_secs,
         (w, h),
         origin,
@@ -402,7 +373,7 @@ fn ingest_entry(
     let mut item = MediaItem::new(
         id,
         path.to_path_buf(),
-        effective_size,
+        byte_size,
         modified_at_unix_secs,
         (w, h),
         origin,
@@ -415,6 +386,7 @@ fn ingest_entry(
     // REQ-ARCH-003: explicitly drop the decoded bitmap and shared preview inside the rayon worker closure.
     drop(shared_preview);
     drop(dyn_img);
+    drop(permit);
     let resize_and_features = t_feat.elapsed();
 
     Ok((
@@ -908,4 +880,10 @@ fn build_scan_report(items: &[MediaItem], plan: &ActionPlan, warnings_count: usi
     }
 
     report
+}
+
+#[test]
+fn wave2_samsung_rgb_frame_fits_but_oversized_frame_is_rejected() {
+    assert!(safe_image_limits().reserve(8160 * 6120 * 3).is_ok());
+    assert!(safe_image_limits().reserve(256 * 1024 * 1024 + 1).is_err());
 }

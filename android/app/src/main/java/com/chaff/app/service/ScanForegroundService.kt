@@ -33,6 +33,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+// Service lifecycle, generation changes and notification callbacks are confined to Main.
+internal class ScanGeneration {
+    private var current = 0L
+    fun start(): Long = ++current
+    fun invalidate() { current++ }
+    fun isCurrent(id: Long) = current == id
+}
 
 data class ScanServiceUiState(
     val isScanning: Boolean = false,
@@ -47,9 +56,10 @@ data class ScanServiceUiState(
  * continues cleanly while the app is minimized or the screen is off (`REQ-AND-007`).
  */
 class ScanForegroundService : Service() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var repository: GalleryRepository
     private lateinit var notificationManager: NotificationManager
+    private val scans = ScanGeneration()
     private var activeJob: Job? = null
     private var lastNotificationMs: Long = 0L
 
@@ -65,48 +75,32 @@ class ScanForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL_SCAN -> {
-                cancelActiveScan(startId)
+                cancelActiveScan()
                 return START_NOT_STICKY
             }
             ACTION_START_SCAN, null -> {
                 val options = extractScanOptions(intent)
-                startScanIfIdle(options, startId)
+                startScanIfIdle(options)
                 return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
         }
     }
 
-    /**
-     * Android 15+ (API 35+) `dataSync` foreground service time-limit handler (`REQ-AND-007`):
-     * cancels work cleanly, flushes the Rust cache checkpoint, and exits without crashing.
-     */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        activeJob?.cancel()
-        activeJob = null
-        repository.flushCacheCheckpointBlocking()
-        _uiState.update {
-            it.copy(
-                isScanning = false,
-                progress = null,
-                errorMessage = "Background scan paused by Android time limit. Cached progress is saved — tap Rescan to finish.",
-            )
-        }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
+        cancelActiveScan("Background scan paused by Android time limit. Tap Rescan to resume.")
     }
 
     override fun onDestroy() {
-        activeJob?.cancel()
+        scans.invalidate()
         serviceScope.cancel()
+        if (activeJob != null) _uiState.update { it.copy(isScanning = false, progress = null) }
         super.onDestroy()
     }
 
-    private fun startScanIfIdle(options: ScanOptions, startId: Int) {
-        if (activeJob?.isActive == true) {
-            return
-        }
-
+    private fun startScanIfIdle(options: ScanOptions) {
+        if (activeJob?.isActive == true) return
+        val generation = scans.start()
         val initialProgress = ScanProgressState()
         _uiState.update {
             it.copy(
@@ -133,65 +127,55 @@ class ScanForegroundService : Service() {
                 val summary = repository.scanDeviceGalleryIncrementally(
                     options = options,
                     onProgress = { snapshot ->
-                        _uiState.update {
-                            it.copy(isScanning = true, progress = snapshot)
-                        }
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastNotificationMs >= NOTIFICATION_THROTTLE_MS) {
-                            lastNotificationMs = now
-                            notifyIfPermitted(
-                                PROGRESS_NOTIFICATION_ID,
-                                buildProgressNotification(snapshot),
-                            )
+                        withContext(Dispatchers.Main.immediate) {
+                            if (!scans.isCurrent(generation)) return@withContext
+                            _uiState.update {
+                                it.copy(isScanning = true, progress = snapshot)
+                            }
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastNotificationMs >= NOTIFICATION_THROTTLE_MS) {
+                                lastNotificationMs = now
+                                notifyIfPermitted(
+                                    PROGRESS_NOTIFICATION_ID,
+                                    buildProgressNotification(snapshot),
+                                )
+                            }
                         }
                     },
+                    onSummary = { updated ->
+                        if (scans.isCurrent(generation)) publishSummary(updated)
+                    },
                 )
-                _uiState.update {
-                    it.copy(
-                        isScanning = false,
-                        progress = null,
-                        latestSummary = summary,
-                        errorMessage = null,
-                        completedVersion = it.completedVersion + 1L,
-                    )
+                if (scans.isCurrent(generation)) {
+                    notifyIfPermitted(COMPLETE_NOTIFICATION_ID, buildCompletionNotification(summary))
                 }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                notifyIfPermitted(
-                    COMPLETE_NOTIFICATION_ID,
-                    buildCompletionNotification(summary),
-                )
-            } catch (_: CancellationException) {
-                repository.flushCacheCheckpointBlocking()
-                _uiState.update {
-                    it.copy(isScanning = false, progress = null)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                if (scans.isCurrent(generation)) {
+                    _uiState.update {
+                        it.copy(errorMessage = err.message ?: "Unable to scan local gallery.")
+                    }
                 }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } catch (err: Throwable) {
-                repository.flushCacheCheckpointBlocking()
-                _uiState.update {
-                    it.copy(
-                        isScanning = false,
-                        progress = null,
-                        errorMessage = err.message ?: "Unable to scan local gallery.",
-                    )
-                }
-                stopForeground(STOP_FOREGROUND_REMOVE)
             } finally {
-                activeJob = null
-                stopSelf(startId)
+                if (scans.isCurrent(generation)) finishScan()
             }
         }
     }
 
-    private fun cancelActiveScan(startId: Int) {
+    private fun cancelActiveScan(message: String? = null) {
+        // Interrupted chunks are checkpointed on IO by the repository.
+        scans.invalidate()
         activeJob?.cancel()
+        _uiState.update { it.copy(errorMessage = message) }
+        finishScan()
+    }
+
+    private fun finishScan() {
         activeJob = null
-        repository.flushCacheCheckpointBlocking()
-        _uiState.update {
-            it.copy(isScanning = false, progress = null)
-        }
+        _uiState.update { it.copy(isScanning = false, progress = null) }
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
+        stopSelf()
     }
 
     private fun ensureNotificationChannels() {
