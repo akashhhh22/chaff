@@ -365,6 +365,56 @@ pub struct FinalizePlanRequest {
     pub diet_min_bytes: Option<u64>,
 }
 
+/// One uncached/changed entry returned by [`diff_cache_json`] (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffCacheItem {
+    pub index: usize,
+    pub needs_exact_hash: bool,
+}
+
+/// Lean diff response returned by [`diff_cache_json`] (zero record JSON sent to Kotlin) (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffCacheData {
+    pub total_entries: usize,
+    pub cache_hits: usize,
+    pub cache_load_ms: u64,
+    pub missing: Vec<DiffCacheItem>,
+}
+
+/// Lean chunk response returned by [`ingest_chunk_to_cache_json`] (`REQ-AND-006`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestChunkToCacheData {
+    pub ingested_count: usize,
+    pub warnings: Vec<ScanWarning>,
+    pub timings: ChunkIngestTimings,
+    pub cache_save_ms: u64,
+}
+
+/// Planning options passed to [`finalize_from_cache_json`] (`REQ-AND-006`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FinalizeOptionsRequest {
+    #[serde(default)]
+    pub warnings: Vec<ScanWarning>,
+    #[serde(default)]
+    pub now_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub memes_only: Option<bool>,
+    #[serde(default)]
+    pub enable_ghost_diet: Option<bool>,
+    #[serde(default)]
+    pub meme_threshold: Option<u8>,
+    #[serde(default)]
+    pub face_shield_enabled: Option<bool>,
+    #[serde(default)]
+    pub face_shield_threshold: Option<u8>,
+    #[serde(default)]
+    pub screenshot_ttl_hours: Option<u64>,
+    #[serde(default)]
+    pub diet_min_bytes: Option<u64>,
+}
+
 /// Optional structured item inside [`ShrinkImagesRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShrinkTargetInput {
@@ -908,6 +958,137 @@ pub fn finalize_plan_json(request_json: &str) -> String {
         let core_records: Vec<IngestedRecord> =
             req.records.into_iter().map(IngestedRecord::from).collect();
 
+        let scan_res =
+            finalize_ingested_records(&core_records, req.warnings, &config, now_epoch_secs, &run_id)
+                .map_err(|e| e.to_string())?;
+
+        Ok(build_scan_gallery_data(scan_res))
+    })
+}
+
+/// Diffs `entries_json` (`Vec<AndroidMediaEntry>`) against the Rust-owned cache at `cache_path`
+/// and returns only uncached/changed entry indices + cache hit count (`REQ-AND-006`).
+pub fn diff_cache_json(cache_path: &str, entries_json: &str) -> String {
+    execute_in_ffi_envelope(|| {
+        let path = crate::cache::validate_cache_path(cache_path)?;
+        let entries: Vec<AndroidMediaEntry> = serde_json::from_str(entries_json)
+            .map_err(|e| format!("invalid entries JSON: {e}"))?;
+        let (cache_load_ms, cache_hits, missing_pairs) =
+            crate::cache::load_and_diff(&path, &entries);
+        let missing = missing_pairs
+            .into_iter()
+            .map(|(index, needs_exact_hash)| DiffCacheItem {
+                index,
+                needs_exact_hash,
+            })
+            .collect();
+
+        Ok(DiffCacheData {
+            total_entries: entries.len(),
+            cache_hits,
+            cache_load_ms,
+            missing,
+        })
+    })
+}
+
+/// Ingests a chunk of `MediaStore` entries, merges into the Rust-owned cache at `cache_path`,
+/// checkpoints atomically, and returns lean counts + warnings + timing telemetry (`REQ-AND-006`).
+pub fn ingest_chunk_to_cache_json(cache_path: &str, chunk_json: &str) -> String {
+    execute_in_ffi_envelope(|| {
+        let path = crate::cache::validate_cache_path(cache_path)?;
+        let req: IngestChunkRequest = serde_json::from_str(chunk_json)
+            .map_err(|e| format!("invalid IngestChunkRequest JSON: {e}"))?;
+
+        let mut config = ChaffConfig {
+            face_shield_enabled: req.face_shield_enabled.unwrap_or(true),
+            ..ChaffConfig::default()
+        };
+        if let Some(raw_face_thresh) = req.face_shield_threshold {
+            let score = ConfidenceScore::try_new(raw_face_thresh).map_err(|e| e.to_string())?;
+            config.face_shield_threshold = score;
+            config.face_shield_min_confidence = score;
+        }
+        if let Some(raw_meme_thresh) = req.meme_threshold {
+            let score = ConfidenceScore::try_new(raw_meme_thresh).map_err(|e| e.to_string())?;
+            config.meme_threshold = score;
+            config.meme_score_threshold = score;
+        }
+
+        let mut scan_inputs = Vec::with_capacity(req.entries.len());
+        for entry in &req.entries {
+            let entry_path = PathBuf::from(&entry.path);
+            let precomputed_face_score = resolve_precomputed_face_score(
+                req.face_scores.as_ref(),
+                Some(entry.content_uri.as_str()),
+                &entry_path,
+            );
+            scan_inputs.push(ScanEntryInput {
+                path: entry_path,
+                content_uri: Some(entry.content_uri.clone()),
+                size_bytes: entry.size_bytes,
+                modified_epoch_secs: entry.modified_epoch_secs,
+                precomputed_face_score,
+                needs_exact_hash: entry.needs_exact_hash.unwrap_or(true),
+            });
+        }
+
+        let heuristic = HeuristicFaceDetector;
+        let noop = NoopFaceDetector;
+        let fallback_detector: &dyn FaceDetector = if config.face_shield_enabled {
+            &heuristic
+        } else {
+            &noop
+        };
+
+        let out = ingest_entries_chunk(&scan_inputs, &config, fallback_detector);
+        let ingested_count = out.records.len();
+        let cache_save_ms = crate::cache::merge_and_checkpoint(&path, out.records)?;
+
+        Ok(IngestChunkToCacheData {
+            ingested_count,
+            warnings: out.warnings,
+            timings: out.timings,
+            cache_save_ms,
+        })
+    })
+}
+
+/// Reads cached records directly inside Rust from `cache_path`, refreshes `content_uri` mappings
+/// against `active_entries_json`, runs the 6-stage planner, and returns only the lean
+/// `ScanResponseDto` (`REQ-AND-006`).
+pub fn finalize_from_cache_json(
+    cache_path: &str,
+    active_entries_json: &str,
+    options_json: &str,
+) -> String {
+    execute_in_ffi_envelope(|| {
+        let path = crate::cache::validate_cache_path(cache_path)?;
+        let active_entries: Vec<AndroidMediaEntry> = serde_json::from_str(active_entries_json)
+            .map_err(|e| format!("invalid active_entries JSON: {e}"))?;
+        let req: FinalizeOptionsRequest = serde_json::from_str(options_json)
+            .map_err(|e| format!("invalid FinalizeOptionsRequest JSON: {e}"))?;
+
+        let proxy_scan_req = ScanRequest {
+            now_epoch_secs: req.now_epoch_secs,
+            run_id: req.run_id.clone(),
+            memes_only: req.memes_only,
+            enable_ghost_diet: req.enable_ghost_diet,
+            meme_threshold: req.meme_threshold,
+            face_shield_enabled: req.face_shield_enabled,
+            face_shield_threshold: req.face_shield_threshold,
+            screenshot_ttl_hours: req.screenshot_ttl_hours,
+            diet_min_bytes: req.diet_min_bytes,
+            ..ScanRequest::default()
+        };
+        let config = build_scan_config(&proxy_scan_req)?;
+        let now_epoch_secs = req.now_epoch_secs.unwrap_or_else(current_epoch_secs);
+        let run_id = req
+            .run_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("android-run-{now_epoch_secs}"));
+
+        let core_records = crate::cache::resolve_active_records(&path, &active_entries);
         let scan_res =
             finalize_ingested_records(&core_records, req.warnings, &config, now_epoch_secs, &run_id)
                 .map_err(|e| e.to_string())?;

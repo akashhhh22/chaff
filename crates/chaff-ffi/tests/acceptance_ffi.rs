@@ -8,10 +8,12 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use chaff_core::{ActionKind, ClutterKind, ProtectionLock, hash_bytes_blake3};
 use chaff_ffi::{
-    AndroidMediaEntry, FfiResponse, FinalizePlanRequest, IngestChunkData, IngestChunkRequest,
-    ScanGalleryData, ScanRequest, ScanResponseDto, ShrinkImagesData, ShrinkImagesRequest,
-    ShrinkTargetInput, VersionData, chaff_version_json, execute_in_ffi_envelope,
-    finalize_plan_json, ingest_chunk_json, scan_gallery_json, shrink_images_json,
+    AndroidMediaEntry, DiffCacheData, FfiResponse, FinalizeOptionsRequest, FinalizePlanRequest,
+    IngestChunkData, IngestChunkRequest, IngestChunkToCacheData, ScanGalleryData, ScanRequest,
+    ScanResponseDto, ShrinkImagesData, ShrinkImagesRequest, ShrinkTargetInput, VersionData,
+    chaff_version_json, diff_cache_json, execute_in_ffi_envelope, finalize_from_cache_json,
+    finalize_plan_json, ingest_chunk_json, ingest_chunk_to_cache_json, scan_gallery_json,
+    shrink_images_json,
 };
 
 static FFI_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -984,4 +986,225 @@ fn step1_ingest_chunk_reports_phase_timing_telemetry() {
         io_ms + decode_ms + feat_ms > 0,
         "expected non-zero measured chunk timing telemetry, got io={io_ms}ms decode={decode_ms}ms features={feat_ms}ms"
     );
+}
+
+/// REQ-AND-006 (Step 2): Rust-owned `chaff_ingest_cache.v3.json` pipeline
+/// (`diff_cache_json` -> `ingest_chunk_to_cache_json` -> `finalize_from_cache_json`)
+/// never sends cached record JSON back to Kotlin, produces the exact same `ActionPlan`
+/// as single-shot `scan_gallery_json`, hits 100% cache on rescan, and upgrades cached
+/// entries when a same-size twin appears.
+#[test]
+fn req_and_006_step2_rust_owned_cache_diff_ingest_finalize_equivalence() {
+    let sandbox = FfiSandbox::new("step2_rust_cache");
+    let cache_path = sandbox.path().join("chaff_ingest_cache.v3.json");
+    let cache_path_str = cache_path.to_string_lossy().into_owned();
+    let now_secs = 1_800_500_000u64;
+
+    // Seed a legacy v2 cache file — Rust MUST safely ignore it and rebuild v3
+    fs::write(&cache_path, r#"{"schema_version":2,"entries":[]}"#).unwrap();
+
+    // Cool blue/teal landscape tones (distinct from skin chroma so Face Shield targets portrait_bytes only)
+    let cam_bytes = encode_stored_png(320, 240, |x, y| {
+        [
+            ((x + y) % 50 + 15) as u8,
+            ((x * 2 + y) % 90 + 70) as u8,
+            ((x ^ y) % 100 + 130) as u8,
+        ]
+    });
+    let meme_bytes = synth_meme_png(520, 520);
+    let portrait_bytes = synth_skin_portrait_png(460, 580);
+    let screen_bytes = encode_stored_png(360, 800, |_, y| {
+        if y < 60 { [25, 35, 45] } else { [248, 248, 250] }
+    });
+    let corrupt_bytes = b"NOT_AN_IMAGE";
+
+    let cam_path = sandbox.write_with_mtime("DCIM/Camera/IMG_10.png", &cam_bytes, now_secs - 9_000);
+    let meme_path = sandbox.write_with_mtime("WhatsApp Images/IMG-WA10.png", &meme_bytes, now_secs - 5_000);
+    let portrait_path = sandbox.write_with_mtime("WhatsApp Images/IMG-WA11.png", &portrait_bytes, now_secs - 4_000);
+    let screen_path = sandbox.write_with_mtime("Screenshots/Screenshot_old.png", &screen_bytes, now_secs - 48 * 3_600);
+    let corrupt_path = sandbox.write_with_mtime("Downloads/bad.jpg", corrupt_bytes, now_secs - 1_000);
+
+    let initial_entries = vec![
+        AndroidMediaEntry {
+            path: cam_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/1001".to_owned(),
+            size_bytes: Some(cam_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 9_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: meme_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/1002".to_owned(),
+            size_bytes: Some(meme_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 5_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: portrait_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/1003".to_owned(),
+            size_bytes: Some(portrait_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 4_000),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: screen_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/1004".to_owned(),
+            size_bytes: Some(screen_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 48 * 3_600),
+            needs_exact_hash: None,
+        },
+        AndroidMediaEntry {
+            path: corrupt_path.to_string_lossy().into_owned(),
+            content_uri: "content://media/external/images/media/1005".to_owned(),
+            size_bytes: Some(corrupt_bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - 1_000),
+            needs_exact_hash: None,
+        },
+    ];
+
+    let entries_json = serde_json::to_string(&initial_entries).unwrap();
+
+    // 1. Diff on cold/legacy cache -> all 5 entries missing, 0 cache hits, unique sizes -> needs_exact_hash = false
+    let diff1_raw = diff_cache_json(&cache_path_str, &entries_json);
+    let diff1: FfiResponse<DiffCacheData> = serde_json::from_str(&diff1_raw).unwrap();
+    assert!(diff1.ok, "diff1 error: {:?}", diff1.error);
+    let diff1_data = diff1.data.unwrap();
+    assert_eq!(diff1_data.total_entries, 5);
+    assert_eq!(diff1_data.cache_hits, 0);
+    assert_eq!(diff1_data.missing.len(), 5);
+    assert!(diff1_data.missing.iter().all(|m| !m.needs_exact_hash));
+
+    // 2. Chunked ingest directly into Rust-managed cache (chunks of 2)
+    let mut warnings = Vec::new();
+    for chunk in diff1_data.missing.chunks(2) {
+        let batch_entries: Vec<AndroidMediaEntry> = chunk
+            .iter()
+            .map(|m| {
+                let mut e = initial_entries[m.index].clone();
+                e.needs_exact_hash = Some(m.needs_exact_hash);
+                e
+            })
+            .collect();
+        let req = IngestChunkRequest {
+            entries: batch_entries,
+            ..IngestChunkRequest::default()
+        };
+        let raw_chunk = ingest_chunk_to_cache_json(&cache_path_str, &serde_json::to_string(&req).unwrap());
+        let parsed: FfiResponse<IngestChunkToCacheData> = serde_json::from_str(&raw_chunk).unwrap();
+        assert!(parsed.ok, "ingest_chunk_to_cache error: {:?}", parsed.error);
+        // Lean response MUST NOT contain a `records` array
+        let v: serde_json::Value = serde_json::from_str(&raw_chunk).unwrap();
+        assert!(v["data"].get("records").is_none());
+        warnings.extend(parsed.data.unwrap().warnings);
+    }
+    assert_eq!(warnings.len(), 1);
+    assert!(cache_path.exists());
+    let cache_disk_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(cache_disk_val["schema_version"], 3);
+    assert!(!cache_path.with_extension("v3.json.tmp").exists());
+
+    // 3. Finalize directly from Rust cache and verify 1-to-1 equivalence with single-shot scan
+    let opts = FinalizeOptionsRequest {
+        warnings: warnings.clone(),
+        now_epoch_secs: Some(now_secs),
+        run_id: Some("step2-equiv".to_owned()),
+        screenshot_ttl_hours: Some(24),
+        face_shield_enabled: Some(true),
+        ..FinalizeOptionsRequest::default()
+    };
+    let fin_raw = finalize_from_cache_json(
+        &cache_path_str,
+        &entries_json,
+        &serde_json::to_string(&opts).unwrap(),
+    );
+    let fin_resp: FfiResponse<ScanResponseDto> = serde_json::from_str(&fin_raw).unwrap();
+    assert!(fin_resp.ok, "finalize_from_cache error: {:?}", fin_resp.error);
+    let fin_data = fin_resp.data.unwrap();
+
+    let single_req = ScanRequest {
+        entries: initial_entries.clone(),
+        now_epoch_secs: Some(now_secs),
+        run_id: Some("step2-equiv".to_owned()),
+        screenshot_ttl_hours: Some(24),
+        face_shield_enabled: Some(true),
+        ..ScanRequest::default()
+    };
+    let single_resp: FfiResponse<ScanResponseDto> =
+        serde_json::from_str(&scan_gallery_json(&serde_json::to_string(&single_req).unwrap()))
+            .unwrap();
+    let single_data = single_resp.data.unwrap();
+
+    assert_eq!(fin_data.trash_uris, single_data.trash_uris);
+    assert_eq!(fin_data.actions, single_data.actions);
+    assert_eq!(fin_data.report, single_data.report);
+    assert_eq!(fin_data.items, single_data.items);
+    assert_eq!(fin_data.warnings, single_data.warnings);
+
+    // 4. Repeat diff on valid 4 images -> 100% cache hit!
+    let valid_entries: Vec<AndroidMediaEntry> = initial_entries[..4].to_vec();
+    let diff2_raw = diff_cache_json(&cache_path_str, &serde_json::to_string(&valid_entries).unwrap());
+    let diff2: FfiResponse<DiffCacheData> = serde_json::from_str(&diff2_raw).unwrap();
+    assert_eq!(diff2.data.as_ref().unwrap().cache_hits, 4);
+    assert!(diff2.data.as_ref().unwrap().missing.is_empty());
+
+    // 5. Add a same-size WhatsApp duplicate of camera photo -> BOTH cam (index 0) and twin (index 4)
+    // must be returned in `missing` with `needs_exact_hash = true`!
+    let wa_dup_path = sandbox.write_with_mtime("WhatsApp Images/IMG-WA-DUP.png", &cam_bytes, now_secs - 300);
+    let mut expanded_entries = valid_entries;
+    expanded_entries.push(AndroidMediaEntry {
+        path: wa_dup_path.to_string_lossy().into_owned(),
+        content_uri: "content://media/external/images/media/1006".to_owned(),
+        size_bytes: Some(cam_bytes.len() as u64),
+        modified_epoch_secs: Some(now_secs - 300),
+        needs_exact_hash: None,
+    });
+    let diff3_raw = diff_cache_json(&cache_path_str, &serde_json::to_string(&expanded_entries).unwrap());
+    let diff3: FfiResponse<DiffCacheData> = serde_json::from_str(&diff3_raw).unwrap();
+    let diff3_data = diff3.data.unwrap();
+    assert_eq!(diff3_data.cache_hits, 3);
+    assert_eq!(diff3_data.missing.len(), 2);
+    assert!(diff3_data.missing.iter().all(|m| m.needs_exact_hash));
+
+    // Ingest those 2 upgraded entries and confirm exact duplicate is caught with Camera kept
+    let upgrade_req = IngestChunkRequest {
+        entries: diff3_data
+            .missing
+            .iter()
+            .map(|m| {
+                let mut e = expanded_entries[m.index].clone();
+                e.needs_exact_hash = Some(m.needs_exact_hash);
+                e
+            })
+            .collect(),
+        ..IngestChunkRequest::default()
+    };
+    let upgrade_resp: FfiResponse<IngestChunkToCacheData> = serde_json::from_str(
+        &ingest_chunk_to_cache_json(&cache_path_str, &serde_json::to_string(&upgrade_req).unwrap()),
+    )
+    .unwrap();
+    assert!(upgrade_resp.ok);
+
+    let fin2_resp: FfiResponse<ScanResponseDto> = serde_json::from_str(&finalize_from_cache_json(
+        &cache_path_str,
+        &serde_json::to_string(&expanded_entries).unwrap(),
+        &serde_json::to_string(&FinalizeOptionsRequest {
+            now_epoch_secs: Some(now_secs),
+            screenshot_ttl_hours: Some(168), // dynamic option change: 7-day TTL -> 0 expired screenshots
+            face_shield_enabled: Some(true),
+            ..FinalizeOptionsRequest::default()
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let fin2 = fin2_resp.data.unwrap();
+    assert_eq!(fin2.report.exact_duplicates, 1);
+    assert_eq!(fin2.report.expired_screenshots, 0);
+    assert!(fin2.trash_uris.contains(&"content://media/external/images/media/1006".to_owned()));
+    assert!(!fin2.trash_uris.contains(&"content://media/external/images/media/1001".to_owned()));
+
+    // 6. Malformed JSON returns panic-safe ok:false envelope
+    let bad: FfiResponse<DiffCacheData> =
+        serde_json::from_str(&diff_cache_json(&cache_path_str, "{not-json")).unwrap();
+    assert!(!bad.ok);
 }

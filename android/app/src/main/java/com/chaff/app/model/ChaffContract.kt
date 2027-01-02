@@ -115,34 +115,30 @@ data class ShrinkSummary(
     val totalSavedBytes: Long,
 )
 
-data class IngestCacheKey(
-    val path: String,
-    val sizeBytes: Long,
-    val modifiedEpochSecs: Long,
-)
-
-data class CachedIngestEntry(
-    val key: IngestCacheKey,
-    val exactHashComputed: Boolean,
-    val recordJson: JSONObject,
-)
-
 data class PendingIngestItem(
     val entry: GalleryInputEntry,
     val needsExactHash: Boolean,
 )
 
-data class CachePartitionResult(
-    val cachedRecordsByPath: Map<String, CachedIngestEntry>,
-    val toIngest: List<PendingIngestItem>,
+data class DiffCacheMissingItem(
+    val index: Int,
+    val needsExactHash: Boolean,
 )
 
-data class ParsedChunkOutput(
-    val records: List<CachedIngestEntry>,
+data class DiffCacheResult(
+    val totalEntries: Int,
+    val cacheHits: Int,
+    val cacheLoadMs: Long,
+    val missing: List<DiffCacheMissingItem>,
+)
+
+data class IngestChunkToCacheResult(
+    val ingestedCount: Int,
     val warnings: List<JSONObject>,
-    val ioExifMs: Long = 0L,
-    val decodeMs: Long = 0L,
-    val resizeAndFeaturesMs: Long = 0L,
+    val ioExifMs: Long,
+    val decodeMs: Long,
+    val resizeAndFeaturesMs: Long,
+    val cacheSaveMs: Long,
 )
 
 enum class ScanStage(val label: String) {
@@ -203,6 +199,91 @@ object ChaffContract {
         }
     }
 
+    fun buildEntriesJson(entries: List<GalleryInputEntry>): String {
+        val arr = JSONArray()
+        for (entry in entries) {
+            arr.put(
+                JSONObject()
+                    .put("path", entry.path)
+                    .put("content_uri", entry.contentUri)
+                    .put("size_bytes", entry.sizeBytes)
+                    .put("modified_epoch_secs", entry.modifiedEpochSecs),
+            )
+        }
+        return arr.toString()
+    }
+
+    fun parseDiffCacheResponseJson(rawJson: String): Result<DiffCacheResult> = runCatching {
+        val root = JSONObject(rawJson)
+        if (!root.optBoolean("ok", false)) {
+            throw IllegalStateException(root.optString("error", "Native cache diff failed"))
+        }
+        val data = root.getJSONObject("data")
+        val missingJson = data.optJSONArray("missing") ?: JSONArray()
+        val missing = ArrayList<DiffCacheMissingItem>(missingJson.length())
+        for (i in 0 until missingJson.length()) {
+            val item = missingJson.optJSONObject(i) ?: continue
+            missing.add(
+                DiffCacheMissingItem(
+                    index = item.getInt("index"),
+                    needsExactHash = item.optBoolean("needs_exact_hash", true),
+                ),
+            )
+        }
+        DiffCacheResult(
+            totalEntries = data.optInt("total_entries", 0),
+            cacheHits = data.optInt("cache_hits", 0),
+            cacheLoadMs = data.optLong("cache_load_ms", 0L).coerceAtLeast(0L),
+            missing = missing,
+        )
+    }
+
+    fun parseIngestChunkToCacheResponseJson(rawJson: String): Result<IngestChunkToCacheResult> =
+        runCatching {
+            val root = JSONObject(rawJson)
+            if (!root.optBoolean("ok", false)) {
+                throw IllegalStateException(
+                    root.optString("error", "Native Rust chunk ingestion failed"),
+                )
+            }
+            val data = root.getJSONObject("data")
+            val warningsJson = data.optJSONArray("warnings") ?: JSONArray()
+            val warnings = ArrayList<JSONObject>(warningsJson.length())
+            for (i in 0 until warningsJson.length()) {
+                warningsJson.optJSONObject(i)?.let { warnings.add(it) }
+            }
+            val timingsObj = data.optJSONObject("timings")
+            IngestChunkToCacheResult(
+                ingestedCount = data.optInt("ingested_count", 0),
+                warnings = warnings,
+                ioExifMs = timingsObj?.optLong("io_exif_ms", 0L)?.coerceAtLeast(0L) ?: 0L,
+                decodeMs = timingsObj?.optLong("decode_ms", 0L)?.coerceAtLeast(0L) ?: 0L,
+                resizeAndFeaturesMs =
+                    timingsObj?.optLong("resize_and_features_ms", 0L)?.coerceAtLeast(0L) ?: 0L,
+                cacheSaveMs = data.optLong("cache_save_ms", 0L).coerceAtLeast(0L),
+            )
+        }
+
+    fun buildFinalizeOptionsJson(
+        warnings: List<JSONObject>,
+        options: ScanOptions,
+        nowEpochSecs: Long,
+    ): String {
+        val warningsArray = JSONArray()
+        for (warn in warnings) {
+            warningsArray.put(warn)
+        }
+        return JSONObject()
+            .put("warnings", warningsArray)
+            .put("face_shield_enabled", options.faceShieldEnabled)
+            .put("meme_threshold", options.memeThreshold.coerceIn(0, 100))
+            .put("screenshot_ttl_hours", options.screenshotTtl.hours)
+            .put("enable_ghost_diet", options.enableGhostDiet)
+            .put("now_epoch_secs", nowEpochSecs)
+            .put("run_id", "android-$nowEpochSecs")
+            .toString()
+    }
+
     fun buildScanRequestJson(
         entries: List<GalleryInputEntry>,
         options: ScanOptions,
@@ -226,6 +307,32 @@ object ChaffContract {
             .put("enable_ghost_diet", options.enableGhostDiet)
             .put("now_epoch_secs", nowEpochSecs)
             .put("run_id", "android-$nowEpochSecs")
+            .toString()
+    }
+
+    fun buildIngestChunkRequestJson(
+        batch: List<PendingIngestItem>,
+        options: ScanOptions,
+    ): String {
+        val entriesArray = JSONArray()
+        for (pending in batch) {
+            val entry = pending.entry
+            entriesArray.put(
+                JSONObject()
+                    .put("path", entry.path)
+                    .put("content_uri", entry.contentUri)
+                    .put("size_bytes", entry.sizeBytes)
+                    .put("modified_epoch_secs", entry.modifiedEpochSecs)
+                    .put("needs_exact_hash", pending.needsExactHash),
+            )
+        }
+
+        // Always compute face_confidence during ingestion so cached records adapt dynamically
+        // when the user toggles Face Shield ON/OFF later without re-decoding image pixels.
+        return JSONObject()
+            .put("entries", entriesArray)
+            .put("face_shield_enabled", true)
+            .put("meme_threshold", options.memeThreshold.coerceIn(0, 100))
             .toString()
     }
 
@@ -326,158 +433,6 @@ object ChaffContract {
         if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
         val gb = mb / 1024.0
         return String.format(Locale.US, "%.2f GB", gb)
-    }
-
-    fun partitionWithCache(
-        entries: List<GalleryInputEntry>,
-        cache: Map<IngestCacheKey, CachedIngestEntry>,
-    ): CachePartitionResult {
-        val sizeCounts = HashMap<Long, Int>(entries.size)
-        for (entry in entries) {
-            sizeCounts[entry.sizeBytes] = (sizeCounts[entry.sizeBytes] ?: 0) + 1
-        }
-
-        val cachedByPath = LinkedHashMap<String, CachedIngestEntry>()
-        val toIngest = ArrayList<PendingIngestItem>()
-
-        for (entry in entries) {
-            val needsExactHash = (sizeCounts[entry.sizeBytes] ?: 0) > 1
-            val key = IngestCacheKey(
-                path = entry.path,
-                sizeBytes = entry.sizeBytes,
-                modifiedEpochSecs = entry.modifiedEpochSecs,
-            )
-            val hit = cache[key]
-            if (hit != null && (!needsExactHash || hit.exactHashComputed)) {
-                val refreshedRecord = JSONObject(hit.recordJson.toString())
-                    .put("content_uri", entry.contentUri)
-                cachedByPath[entry.path] = hit.copy(recordJson = refreshedRecord)
-            } else {
-                toIngest.add(
-                    PendingIngestItem(
-                        entry = entry,
-                        needsExactHash = needsExactHash,
-                    ),
-                )
-            }
-        }
-
-        return CachePartitionResult(
-            cachedRecordsByPath = cachedByPath,
-            toIngest = toIngest,
-        )
-    }
-
-    fun buildIngestChunkRequestJson(
-        batch: List<PendingIngestItem>,
-        options: ScanOptions,
-    ): String {
-        val entriesArray = JSONArray()
-        for (pending in batch) {
-            val entry = pending.entry
-            entriesArray.put(
-                JSONObject()
-                    .put("path", entry.path)
-                    .put("content_uri", entry.contentUri)
-                    .put("size_bytes", entry.sizeBytes)
-                    .put("modified_epoch_secs", entry.modifiedEpochSecs)
-                    .put("needs_exact_hash", pending.needsExactHash),
-            )
-        }
-
-        // Always compute face_confidence during ingestion so cached records adapt dynamically
-        // when the user toggles Face Shield ON/OFF later without re-decoding image pixels.
-        return JSONObject()
-            .put("entries", entriesArray)
-            .put("face_shield_enabled", true)
-            .put("meme_threshold", options.memeThreshold.coerceIn(0, 100))
-            .toString()
-    }
-
-    fun parseIngestChunkResponseJson(
-        rawJson: String,
-        batchByPath: Map<String, GalleryInputEntry>,
-    ): Result<ParsedChunkOutput> = runCatching {
-        val root = JSONObject(rawJson)
-        if (!root.optBoolean("ok", false)) {
-            throw IllegalStateException(
-                root.optString("error", "Native Rust chunk ingestion failed"),
-            )
-        }
-
-        val data = root.getJSONObject("data")
-        val recordsJson = data.optJSONArray("records") ?: JSONArray()
-        val warningsJson = data.optJSONArray("warnings") ?: JSONArray()
-
-        val parsedRecords = ArrayList<CachedIngestEntry>(recordsJson.length())
-        for (i in 0 until recordsJson.length()) {
-            val recObj = recordsJson.getJSONObject(i)
-            val itemObj = recObj.getJSONObject("item")
-            val itemPath = itemObj.optString("path", "")
-            val sourceEntry = batchByPath[itemPath]
-            val sizeBytes = sourceEntry?.sizeBytes ?: itemObj.optLong("byte_size", 0L)
-            val modifiedSecs =
-                sourceEntry?.modifiedEpochSecs ?: itemObj.optLong("modified_at_unix_secs", 0L)
-            val exactComputed = recObj.optBoolean("exact_hash_computed", true)
-
-            parsedRecords.add(
-                CachedIngestEntry(
-                    key = IngestCacheKey(
-                        path = itemPath,
-                        sizeBytes = sizeBytes,
-                        modifiedEpochSecs = modifiedSecs,
-                    ),
-                    exactHashComputed = exactComputed,
-                    recordJson = recObj,
-                ),
-            )
-        }
-
-        val parsedWarnings = ArrayList<JSONObject>(warningsJson.length())
-        for (i in 0 until warningsJson.length()) {
-            warningsJson.optJSONObject(i)?.let { parsedWarnings.add(it) }
-        }
-
-        val timingsObj = data.optJSONObject("timings")
-        val ioExifMs = timingsObj?.optLong("io_exif_ms", 0L)?.coerceAtLeast(0L) ?: 0L
-        val decodeMs = timingsObj?.optLong("decode_ms", 0L)?.coerceAtLeast(0L) ?: 0L
-        val resizeAndFeaturesMs =
-            timingsObj?.optLong("resize_and_features_ms", 0L)?.coerceAtLeast(0L) ?: 0L
-
-        ParsedChunkOutput(
-            records = parsedRecords,
-            warnings = parsedWarnings,
-            ioExifMs = ioExifMs,
-            decodeMs = decodeMs,
-            resizeAndFeaturesMs = resizeAndFeaturesMs,
-        )
-    }
-
-    fun buildFinalizePlanRequestJson(
-        orderedRecords: List<JSONObject>,
-        warnings: List<JSONObject>,
-        options: ScanOptions,
-        nowEpochSecs: Long,
-    ): String {
-        val recordsArray = JSONArray()
-        for (rec in orderedRecords) {
-            recordsArray.put(rec)
-        }
-        val warningsArray = JSONArray()
-        for (warn in warnings) {
-            warningsArray.put(warn)
-        }
-
-        return JSONObject()
-            .put("records", recordsArray)
-            .put("warnings", warningsArray)
-            .put("face_shield_enabled", options.faceShieldEnabled)
-            .put("meme_threshold", options.memeThreshold.coerceIn(0, 100))
-            .put("screenshot_ttl_hours", options.screenshotTtl.hours)
-            .put("enable_ghost_diet", options.enableGhostDiet)
-            .put("now_epoch_secs", nowEpochSecs)
-            .put("run_id", "android-$nowEpochSecs")
-            .toString()
     }
 
     fun dashboardSummaryToJson(summary: DashboardSummary): JSONObject {

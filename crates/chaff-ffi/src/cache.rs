@@ -1,0 +1,235 @@
+//! Rust-owned incremental ingestion cache (`schema_version = 3`) for `chaff-ffi` (`REQ-AND-006`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use chaff_core::IngestedRecord;
+use serde::{Deserialize, Serialize};
+
+use crate::contract::{AndroidMediaEntry, IngestedRecordDto};
+
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+}
+
+impl CacheKey {
+    pub fn from_entry(entry: &AndroidMediaEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            size_bytes: entry.size_bytes.unwrap_or(0),
+            modified_epoch_secs: entry.modified_epoch_secs.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheEntryV3 {
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+    pub exact_hash_computed: bool,
+    pub record: IngestedRecordDto,
+}
+
+impl CacheEntryV3 {
+    pub fn key(&self) -> CacheKey {
+        CacheKey {
+            path: self.path.clone(),
+            size_bytes: self.size_bytes,
+            modified_epoch_secs: self.modified_epoch_secs,
+        }
+    }
+
+    pub fn from_record(rec: IngestedRecord) -> Self {
+        Self {
+            path: rec.item.path.to_string_lossy().into_owned(),
+            size_bytes: rec.item.byte_size,
+            modified_epoch_secs: rec.item.modified_at_unix_secs,
+            exact_hash_computed: rec.exact_hash_computed,
+            record: IngestedRecordDto::from(rec),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheFileV3 {
+    pub schema_version: u32,
+    pub entries: Vec<CacheEntryV3>,
+}
+
+type CacheMap = HashMap<CacheKey, CacheEntryV3>;
+
+fn global_cache_registry() -> &'static Mutex<HashMap<PathBuf, CacheMap>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, CacheMap>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn validate_cache_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("cache_path must not be empty".to_owned());
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn load_map_from_disk(path: &Path) -> CacheMap {
+    let Ok(file) = File::open(path) else {
+        return HashMap::new();
+    };
+    let reader = BufReader::new(file);
+    let Ok(parsed): Result<CacheFileV3, _> = serde_json::from_reader(reader) else {
+        return HashMap::new();
+    };
+    if parsed.schema_version != CACHE_SCHEMA_VERSION {
+        return HashMap::new();
+    }
+
+    let mut map = HashMap::with_capacity(parsed.entries.len());
+    for entry in parsed.entries {
+        map.insert(entry.key(), entry);
+    }
+    map
+}
+
+fn save_map_atomic(path: &Path, map: &CacheMap) -> Result<u64, String> {
+    let started = Instant::now();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create cache dir {}: {e}", parent.display()))?;
+    }
+
+    let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
+    let payload = CacheFileV3 {
+        schema_version: CACHE_SCHEMA_VERSION,
+        entries: map.values().cloned().collect(),
+    };
+
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("failed to create temp cache {}: {e}", tmp_path.display()))?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, &payload)
+            .map_err(|e| format!("failed to serialize cache JSON: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush temp cache: {e}"))?;
+        drop(writer);
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("failed to replace cache {}: {e}", path.display()))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res?;
+
+    Ok(started.elapsed().as_millis() as u64)
+}
+
+/// Reloads `path` from disk into the in-memory registry and returns `(cache_load_ms, diff_hits, missing)`.
+pub fn load_and_diff(
+    path: &Path,
+    entries: &[AndroidMediaEntry],
+) -> (u64, usize, Vec<(usize, bool)>) {
+    let started = Instant::now();
+    let map = load_map_from_disk(path);
+    let load_ms = started.elapsed().as_millis() as u64;
+
+    let mut size_counts: HashMap<u64, usize> = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(sz) = entry.size_bytes {
+            *size_counts.entry(sz).or_insert(0) += 1;
+        }
+    }
+
+    let mut hits = 0usize;
+    let mut missing = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let needs_exact_hash = entry
+            .size_bytes
+            .is_some_and(|sz| size_counts.get(&sz).copied().unwrap_or(0) > 1);
+        let key = CacheKey::from_entry(entry);
+        match map.get(&key) {
+            Some(cached) if !needs_exact_hash || cached.exact_hash_computed => {
+                hits += 1;
+            }
+            _ => {
+                missing.push((idx, needs_exact_hash));
+            }
+        }
+    }
+
+    let mut guard = global_cache_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.insert(path.to_path_buf(), map);
+
+    (load_ms, hits, missing)
+}
+
+/// Merges newly ingested records into the cached map for `path` and atomically checkpoints to disk.
+pub fn merge_and_checkpoint(
+    path: &Path,
+    new_records: Vec<IngestedRecord>,
+) -> Result<u64, String> {
+    let mut guard = global_cache_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let map = guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| load_map_from_disk(path));
+
+    for rec in new_records {
+        let cached = CacheEntryV3::from_record(rec);
+        map.insert(cached.key(), cached);
+    }
+
+    save_map_atomic(path, map)
+}
+
+/// Reads active records directly from the Rust-owned cache for `path` (reloading from disk if cold),
+/// refreshes `content_uri` bindings, prunes deleted keys if any were removed, and returns ordered records.
+pub fn resolve_active_records(
+    path: &Path,
+    active_entries: &[AndroidMediaEntry],
+) -> Vec<IngestedRecord> {
+    let mut guard = global_cache_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let map = guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| load_map_from_disk(path));
+
+    let mut active_keys = HashSet::with_capacity(active_entries.len());
+    let mut ordered = Vec::with_capacity(active_entries.len());
+
+    for entry in active_entries {
+        let key = CacheKey::from_entry(entry);
+        active_keys.insert(key.clone());
+        if let Some(cached) = map.get(&key) {
+            let mut rec = IngestedRecord::from(cached.record.clone());
+            rec.content_uri = Some(entry.content_uri.clone());
+            ordered.push(rec);
+        }
+    }
+
+    let before_len = map.len();
+    map.retain(|k, _| active_keys.contains(k));
+    if map.len() != before_len {
+        let _ = save_map_atomic(path, map);
+    }
+
+    ordered
+}

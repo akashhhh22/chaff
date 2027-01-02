@@ -1,19 +1,18 @@
 package com.chaff.app
 
-import com.chaff.app.data.IngestCacheStore
 import com.chaff.app.data.LastScanStore
 import com.chaff.app.model.ActionCandidate
-import com.chaff.app.model.CachedIngestEntry
 import com.chaff.app.model.ChaffContract
 import com.chaff.app.model.DashboardSummary
 import com.chaff.app.model.GalleryInputEntry
-import com.chaff.app.model.IngestCacheKey
+import com.chaff.app.model.PendingIngestItem
 import com.chaff.app.model.ScanOptions
 import com.chaff.app.model.ScanProgressState
 import com.chaff.app.model.ScanStage
 import com.chaff.app.model.ScanTimings
 import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.model.SmartBucket
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -120,7 +119,7 @@ class ChaffAppVerificationTest {
                 "diet_paths": ["/storage/emulated/0/DCIM/Camera/IMG_BIG.jpg"],
                 "actions": [
                   {
-                    "media_id": 1,
+                    "media_id": "1",
                     "path": "/storage/emulated/0/WhatsApp Images/IMG-WA0001.jpg",
                     "content_uri": "content://media/external/images/media/1",
                     "action_kind": "AutoTrash",
@@ -132,7 +131,7 @@ class ChaffAppVerificationTest {
                     "reclaimable_bytes": 400000
                   },
                   {
-                    "media_id": 2,
+                    "media_id": "2",
                     "path": "/storage/emulated/0/DCIM/Camera/BURST_2.jpg",
                     "content_uri": "content://media/external/images/media/2",
                     "action_kind": "AutoTrash",
@@ -144,7 +143,7 @@ class ChaffAppVerificationTest {
                     "reclaimable_bytes": 1600000
                   },
                   {
-                    "media_id": 3,
+                    "media_id": "3",
                     "path": "/storage/emulated/0/Pictures/Screenshots/Screenshot_old.png",
                     "content_uri": "content://media/external/images/media/3",
                     "action_kind": "AutoTrash",
@@ -156,7 +155,7 @@ class ChaffAppVerificationTest {
                     "reclaimable_bytes": 900000
                   },
                   {
-                    "media_id": 4,
+                    "media_id": "4",
                     "path": "/storage/emulated/0/DCIM/Camera/IMG_DARK.jpg",
                     "content_uri": "content://media/external/images/media/4",
                     "action_kind": "AutoTrash",
@@ -168,7 +167,7 @@ class ChaffAppVerificationTest {
                     "reclaimable_bytes": 1100000
                   },
                   {
-                    "media_id": 5,
+                    "media_id": "5",
                     "path": "/storage/emulated/0/DCIM/Camera/IMG_BIG.jpg",
                     "content_uri": "content://media/external/images/media/5",
                     "action_kind": "GhostDiet",
@@ -263,121 +262,7 @@ class ChaffAppVerificationTest {
     }
 
     @Test
-    fun req_and_006_partition_cache_hits_and_size_gated_exact_hash_flags() {
-        val uniqueCachedEntry = GalleryInputEntry(
-            path = "/storage/emulated/0/DCIM/Camera/IMG_100.jpg",
-            contentUri = "content://media/external/images/media/100",
-            sizeBytes = 1_111_111L,
-            modifiedEpochSecs = 1_798_000_100L,
-        )
-        val newlyCollidingCachedEntry = GalleryInputEntry(
-            path = "/storage/emulated/0/DCIM/Camera/IMG_200.jpg",
-            contentUri = "content://media/external/images/media/200",
-            sizeBytes = 2_222_222L,
-            modifiedEpochSecs = 1_798_000_200L,
-        )
-        val whatsappForwardSameSize = GalleryInputEntry(
-            path = "/storage/emulated/0/WhatsApp Images/IMG-WA0200.jpg",
-            contentUri = "content://media/external/images/media/201",
-            sizeBytes = 2_222_222L,
-            modifiedEpochSecs = 1_798_000_300L,
-        )
-        val brandNewUniqueSize = GalleryInputEntry(
-            path = "/storage/emulated/0/Pictures/Screenshots/Screen_1.png",
-            contentUri = "content://media/external/images/media/300",
-            sizeBytes = 333_333L,
-            modifiedEpochSecs = 1_798_000_400L,
-        )
-
-        val key100 = IngestCacheKey(uniqueCachedEntry.path, uniqueCachedEntry.sizeBytes, uniqueCachedEntry.modifiedEpochSecs)
-        val key200 = IngestCacheKey(
-            newlyCollidingCachedEntry.path,
-            newlyCollidingCachedEntry.sizeBytes,
-            newlyCollidingCachedEntry.modifiedEpochSecs,
-        )
-        val cache = mapOf(
-            key100 to CachedIngestEntry(
-                key = key100,
-                exactHashComputed = false,
-                recordJson = JSONObject().put("content_uri", "content://old/100"),
-            ),
-            // Previously unique size (exactHashComputed = false), now has a size twin (2_222_222L)!
-            key200 to CachedIngestEntry(
-                key = key200,
-                exactHashComputed = false,
-                recordJson = JSONObject().put("content_uri", "content://old/200"),
-            ),
-        )
-
-        val part = ChaffContract.partitionWithCache(
-            entries = listOf(
-                uniqueCachedEntry,
-                newlyCollidingCachedEntry,
-                whatsappForwardSameSize,
-                brandNewUniqueSize,
-            ),
-            cache = cache,
-        )
-
-        // Only IMG_100 is a valid cache hit (its content_uri refreshed to latest MediaStore URI)
-        assertEquals(1, part.cachedRecordsByPath.size)
-        assertEquals(
-            "content://media/external/images/media/100",
-            part.cachedRecordsByPath.getValue(uniqueCachedEntry.path).recordJson.getString("content_uri"),
-        )
-
-        // IMG_200 and IMG-WA0200 share size 2_222_222 -> both queued with needsExactHash = true!
-        // Screen_1 has unique size 333_333 -> queued with needsExactHash = false!
-        assertEquals(3, part.toIngest.size)
-        val byPath = part.toIngest.associateBy { it.entry.path }
-        assertTrue(byPath.getValue(newlyCollidingCachedEntry.path).needsExactHash)
-        assertTrue(byPath.getValue(whatsappForwardSameSize.path).needsExactHash)
-        assertFalse(byPath.getValue(brandNewUniqueSize.path).needsExactHash)
-    }
-
-    @Test
-    fun req_and_006_ingest_cache_store_atomic_persistence_and_corrupt_recovery() {
-        val tempDir = Files.createTempDirectory("chaff_cache_test").toFile()
-        try {
-            val cacheFile = File(tempDir, "chaff_ingest_cache.json")
-            val store = IngestCacheStore(cacheFile)
-
-            // Missing file loads empty cleanly
-            assertTrue(store.load().isEmpty())
-
-            val key = IngestCacheKey("/storage/emulated/0/DCIM/IMG_1.jpg", 512_000L, 1_798_500_000L)
-            val record = JSONObject()
-                .put("content_uri", "content://media/external/images/media/11")
-                .put("exact_hash_computed", true)
-            store.save(
-                listOf(
-                    CachedIngestEntry(
-                        key = key,
-                        exactHashComputed = true,
-                        recordJson = record,
-                    ),
-                ),
-            )
-
-            val loaded = store.load()
-            assertEquals(1, loaded.size)
-            assertTrue(loaded.getValue(key).exactHashComputed)
-            assertEquals(
-                "content://media/external/images/media/11",
-                loaded.getValue(key).recordJson.getString("content_uri"),
-            )
-            assertFalse(File(tempDir, "chaff_ingest_cache.json.tmp").exists())
-
-            // Corrupt cache file gracefully recovers to emptyMap() without throwing
-            cacheFile.writeText("{corrupt-json-payload")
-            assertTrue(store.load().isEmpty())
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun req_and_006_chunk_finalize_json_and_live_meter_formatting() {
+    fun req_and_006_live_meter_formatting_and_chunk_request_schema() {
         val state = ScanProgressState(
             stage = ScanStage.SCANNING_CHUNKS,
             processedPhotos = 360,
@@ -401,7 +286,7 @@ class ChaffAppVerificationTest {
         )
         val chunkReq = JSONObject(
             ChaffContract.buildIngestChunkRequestJson(
-                batch = listOf(com.chaff.app.model.PendingIngestItem(entry, needsExactHash = false)),
+                batch = listOf(PendingIngestItem(entry, needsExactHash = false)),
                 options = ScanOptions(faceShieldEnabled = false, memeThreshold = 80),
             ),
         )
@@ -410,188 +295,117 @@ class ChaffAppVerificationTest {
             false,
             chunkReq.getJSONArray("entries").getJSONObject(0).getBoolean("needs_exact_hash"),
         )
-
-        val mockChunkResp = """
-            {
-              "ok": true,
-              "data": {
-                "records": [
-                  {
-                    "item": {
-                      "path": "/storage/emulated/0/WhatsApp Images/IMG-WA0999.jpg",
-                      "byte_size": 420000,
-                      "modified_at_unix_secs": 1798700000
-                    },
-                    "content_uri": "content://media/external/images/media/999",
-                    "exact_hash_computed": false
-                  }
-                ],
-                "warnings": []
-              }
-            }
-        """.trimIndent()
-        val parsedChunk = ChaffContract
-            .parseIngestChunkResponseJson(mockChunkResp, mapOf(entry.path to entry))
-            .getOrThrow()
-        assertEquals(1, parsedChunk.records.size)
-        assertFalse(parsedChunk.records[0].exactHashComputed)
-
-        val finReq = JSONObject(
-            ChaffContract.buildFinalizePlanRequestJson(
-                orderedRecords = parsedChunk.records.map { it.recordJson },
-                warnings = parsedChunk.warnings,
-                options = ScanOptions(
-                    faceShieldEnabled = false,
-                    memeThreshold = 80,
-                    screenshotTtl = ScreenshotTtlOption.DAYS_30,
-                ),
-                nowEpochSecs = 1_798_800_000L,
-            ),
-        )
-        assertEquals(false, finReq.getBoolean("face_shield_enabled"))
-        assertEquals(720L, finReq.getLong("screenshot_ttl_hours"))
-        assertEquals(1, finReq.getJSONArray("records").length())
     }
 
     @Test
-    fun req_and_006_org_json_preserves_u64_max_strings_and_discards_v1_float_corrupted_cache() {
-        val tempDir = Files.createTempDirectory("chaff_u64_cache_test").toFile()
-        try {
-            val cacheFile = File(tempDir, "chaff_ingest_cache.json")
-            val store = IngestCacheStore(cacheFile)
+    fun req_and_006_step2_rust_owned_cache_contract_and_no_kotlin_cache_store() {
+        // 1. IngestCacheStore.kt must no longer exist in Android Kotlin sources
+        val legacyStoreCandidates = listOf(
+            File("src/main/java/com/chaff/app/data/IngestCacheStore.kt"),
+            File("app/src/main/java/com/chaff/app/data/IngestCacheStore.kt"),
+        )
+        assertTrue(
+            "IngestCacheStore.kt must be deleted; Rust owns chaff_ingest_cache.v3.json",
+            legacyStoreCandidates.none { it.exists() },
+        )
 
-            // 1. Legacy v1 cache containing float-corrupted `1.0718489977818155E19` MUST be discarded!
-            cacheFile.writeText(
-                """
-                {
-                  "version": 1,
-                  "entries": [
-                    {
-                      "path": "/storage/emulated/0/DCIM/Camera/IMG_LEGACY.jpg",
-                      "size_bytes": 512000,
-                      "modified_epoch_secs": 1798500000,
-                      "exact_hash_computed": false,
-                      "record": {
-                        "item": { "id": 1.0718489977818155E19 }
-                      }
-                    }
-                  ]
-                }
-                """.trimIndent(),
-            )
-            assertTrue(
-                "Legacy v1 cache without schema_version=2 must be discarded cleanly",
-                store.load().isEmpty(),
-            )
+        // 2. GalleryRepository.kt must use nativeDiffCache / nativeIngestChunkToCache / nativeFinalizeFromCache
+        val repoCandidates = listOf(
+            File("src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+            File("app/src/main/java/com/chaff/app/data/GalleryRepository.kt"),
+        )
+        val repoSrc = repoCandidates.first { it.exists() }.readText()
+        assertTrue(repoSrc.contains("chaff_ingest_cache.v3.json"))
+        assertTrue(repoSrc.contains("ChaffNative.nativeDiffCache"))
+        assertTrue(repoSrc.contains("ChaffNative.nativeIngestChunkToCache"))
+        assertTrue(repoSrc.contains("ChaffNative.nativeFinalizeFromCache"))
 
-            // 2. Round-trip u64::MAX ("18446744073709551615") and Galaxy A55 ("10718489977818155123")
-            // through org.json -> IngestCacheStore v2 -> FinalizePlanRequest with zero float conversion!
-            val u64MaxStr = "18446744073709551615"
-            val a55IdStr = "10718489977818155123"
-            val entry = GalleryInputEntry(
-                path = "/storage/emulated/0/WhatsApp Images/IMG-WA7777.jpg",
-                contentUri = "content://media/external/images/media/7777",
-                sizeBytes = 640_000L,
+        // 3. Lean entries JSON builder
+        val entries = listOf(
+            GalleryInputEntry(
+                path = "/storage/emulated/0/DCIM/Camera/IMG_1.jpg",
+                contentUri = "content://media/external/images/media/1",
+                sizeBytes = 512_000L,
                 modifiedEpochSecs = 1_798_900_000L,
-            )
-            val chunkRespWithMaxU64 = """
-                {
-                  "ok": true,
-                  "data": {
-                    "records": [
-                      {
-                        "item": {
-                          "id": "$u64MaxStr",
-                          "path": "${entry.path}",
-                          "byte_size": 640000,
-                          "modified_at_unix_secs": 1798900000,
-                          "perceptual_hash": {
-                            "dhash": "$u64MaxStr",
-                            "phash": "$a55IdStr"
-                          }
-                        },
-                        "content_uri": "${entry.contentUri}",
-                        "meme_assessment": {
-                          "media_id": "$u64MaxStr"
-                        },
-                        "exact_hash_computed": false
-                      }
-                    ],
-                    "warnings": []
-                  }
-                }
-            """.trimIndent()
+            ),
+        )
+        val entriesArr = JSONArray(ChaffContract.buildEntriesJson(entries))
+        assertEquals(1, entriesArr.length())
+        assertEquals(512_000L, entriesArr.getJSONObject(0).getLong("size_bytes"))
+        assertEquals("content://media/external/images/media/1", entriesArr.getJSONObject(0).getString("content_uri"))
 
-            val parsed = ChaffContract
-                .parseIngestChunkResponseJson(chunkRespWithMaxU64, mapOf(entry.path to entry))
-                .getOrThrow()
-            store.save(parsed.records)
+        // 4. Lean DiffCacheData parser
+        val diffJson = """
+            {
+              "ok": true,
+              "data": {
+                "total_entries": 4,
+                "cache_hits": 2,
+                "cache_load_ms": 17,
+                "missing": [
+                  { "index": 1, "needs_exact_hash": true },
+                  { "index": 3, "needs_exact_hash": false }
+                ]
+              }
+            }
+        """.trimIndent()
+        val diff = ChaffContract.parseDiffCacheResponseJson(diffJson).getOrThrow()
+        assertEquals(4, diff.totalEntries)
+        assertEquals(2, diff.cacheHits)
+        assertEquals(17L, diff.cacheLoadMs)
+        assertEquals(2, diff.missing.size)
+        assertTrue(diff.missing[0].needsExactHash)
+        assertFalse(diff.missing[1].needsExactHash)
 
-            val rawSavedCache = cacheFile.readText()
-            assertEquals(2, JSONObject(rawSavedCache).getInt("schema_version"))
+        // 5. Lean IngestChunkToCacheData parser (with Rust timings + cache_save_ms)
+        val chunkCacheJson = """
+            {
+              "ok": true,
+              "data": {
+                "ingested_count": 36,
+                "warnings": [{ "path": "/bad.jpg", "reason": "corrupt" }],
+                "timings": {
+                  "io_exif_ms": 115,
+                  "decode_ms": 420,
+                  "resize_and_features_ms": 87
+                },
+                "cache_save_ms": 23
+              }
+            }
+        """.trimIndent()
+        val chunkOut = ChaffContract.parseIngestChunkToCacheResponseJson(chunkCacheJson).getOrThrow()
+        assertEquals(36, chunkOut.ingestedCount)
+        assertEquals(1, chunkOut.warnings.size)
+        assertEquals(115L, chunkOut.ioExifMs)
+        assertEquals(420L, chunkOut.decodeMs)
+        assertEquals(87L, chunkOut.resizeAndFeaturesMs)
+        assertEquals(23L, chunkOut.cacheSaveMs)
 
-            val reloaded = store.load()
-            assertEquals(1, reloaded.size)
-            val reloadedRecord = reloaded.values.first().recordJson
+        // 6. FinalizeOptionsRequest JSON builder (no cached records!)
+        val optsObj = JSONObject(
+            ChaffContract.buildFinalizeOptionsJson(
+                warnings = chunkOut.warnings,
+                options = ScanOptions(
+                    faceShieldEnabled = false,
+                    memeThreshold = 82,
+                    screenshotTtl = ScreenshotTtlOption.DAYS_30,
+                ),
+                nowEpochSecs = 1_798_950_000L,
+            ),
+        )
+        assertFalse(optsObj.has("records"))
+        assertEquals(false, optsObj.getBoolean("face_shield_enabled"))
+        assertEquals(82, optsObj.getInt("meme_threshold"))
+        assertEquals(720L, optsObj.getLong("screenshot_ttl_hours"))
+        assertEquals(1, optsObj.getJSONArray("warnings").length())
 
-            val finJson = ChaffContract.buildFinalizePlanRequestJson(
-                orderedRecords = listOf(reloadedRecord),
-                warnings = emptyList(),
-                options = ScanOptions(),
-                nowEpochSecs = 1_798_905_000L,
-            )
-            assertFalse(
-                "org.json must never emit scientific-notation floats for u64 strings: $finJson",
-                finJson.contains("e+", ignoreCase = true) || finJson.contains("1.84467", ignoreCase = true),
-            )
-            assertTrue(finJson.contains("\"$u64MaxStr\""))
-            assertTrue(finJson.contains("\"$a55IdStr\""))
-
-            val recOut = JSONObject(finJson).getJSONArray("records").getJSONObject(0)
-            assertEquals(u64MaxStr, recOut.getJSONObject("item").getString("id"))
-            assertEquals(
-                u64MaxStr,
-                recOut.getJSONObject("item").getJSONObject("perceptual_hash").getString("dhash"),
-            )
-            assertEquals(
-                a55IdStr,
-                recOut.getJSONObject("item").getJSONObject("perceptual_hash").getString("phash"),
-            )
-            assertEquals(u64MaxStr, recOut.getJSONObject("meme_assessment").getString("media_id"))
-
-            // 3. Also verify ScanResponseDto action media_id > i64::MAX parses losslessly as String
-            val scanRespWithMaxU64 = """
-                {
-                  "ok": true,
-                  "data": {
-                    "run_id": "a55-u64",
-                    "trash_uris": ["${entry.contentUri}"],
-                    "diet_paths": [],
-                    "actions": [
-                      {
-                        "media_id": "$u64MaxStr",
-                        "path": "${entry.path}",
-                        "content_uri": "${entry.contentUri}",
-                        "action_kind": "AutoTrash",
-                        "clutter_kind": "Meme",
-                        "reason": "Meme candidate",
-                        "confidence": 85,
-                        "meme_score": 85,
-                        "protection_locks": [],
-                        "reclaimable_bytes": 640000
-                      }
-                    ],
-                    "items": [],
-                    "report": { "scanned_files": 1, "total_reclaimable_bytes": 640000 },
-                    "warnings": []
-                  }
-                }
-            """.trimIndent()
-            val summary = ChaffContract.parseScanResponseJson(scanRespWithMaxU64).getOrThrow()
-            assertEquals(u64MaxStr, summary.byBucket.getValue(SmartBucket.MEMES).single().mediaId)
-        } finally {
-            tempDir.deleteRecursively()
-        }
+        // 7. Error envelope returns failure without throwing
+        assertTrue(
+            ChaffContract.parseDiffCacheResponseJson("""{"ok":false,"error":"bad json"}""").isFailure,
+        )
+        assertTrue(
+            ChaffContract.parseIngestChunkToCacheResponseJson("""{"ok":false,"error":"boom"}""").isFailure,
+        )
     }
 
     @Test
@@ -680,35 +494,5 @@ class ChaffAppVerificationTest {
         } finally {
             tempDir.deleteRecursively()
         }
-    }
-
-    @Test
-    fun step1_parse_ingest_chunk_response_extracts_rust_timing_fields() {
-        val entry = GalleryInputEntry(
-            path = "/storage/emulated/0/DCIM/Camera/IMG_T.jpg",
-            contentUri = "content://media/external/images/media/901",
-            sizeBytes = 300_000L,
-            modifiedEpochSecs = 1_798_950_000L,
-        )
-        val raw = """
-            {
-              "ok": true,
-              "data": {
-                "records": [],
-                "warnings": [],
-                "timings": {
-                  "io_exif_ms": 115,
-                  "decode_ms": 420,
-                  "resize_and_features_ms": 87
-                }
-              }
-            }
-        """.trimIndent()
-        val parsed = ChaffContract
-            .parseIngestChunkResponseJson(raw, mapOf(entry.path to entry))
-            .getOrThrow()
-        assertEquals(115L, parsed.ioExifMs)
-        assertEquals(420L, parsed.decodeMs)
-        assertEquals(87L, parsed.resizeAndFeaturesMs)
     }
 }

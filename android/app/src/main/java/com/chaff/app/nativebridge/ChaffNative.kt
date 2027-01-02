@@ -23,5 +23,18 @@ object ChaffNative {
     external fun nativeFinalizePlan(requestJson: String): String
 
     @JvmStatic
+    external fun nativeDiffCache(cachePath: String, entriesJson: String): String
+
+    @JvmStatic
+    external fun nativeIngestChunkToCache(cachePath: String, chunkJson: String): String
+
+    @JvmStatic
+    external fun nativeFinalizeFromCache(
+        cachePath: String,
+        activeEntriesJson: String,
+        optionsJson: String,
+    ): String
+
+    @JvmStatic
     external fun nativeShrinkImages(requestJson: String): String
 }

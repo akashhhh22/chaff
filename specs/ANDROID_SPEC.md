@@ -50,6 +50,9 @@ flowchart LR
    - `Java_com_chaff_app_nativebridge_ChaffNative_nativeScanGallery(JNIEnv, JClass, JString) -> jstring`
    - `Java_com_chaff_app_nativebridge_ChaffNative_nativeIngestChunk(JNIEnv, JClass, JString) -> jstring`
    - `Java_com_chaff_app_nativebridge_ChaffNative_nativeFinalizePlan(JNIEnv, JClass, JString) -> jstring`
+   - `Java_com_chaff_app_nativebridge_ChaffNative_nativeDiffCache(JNIEnv, JClass, JString, JString) -> jstring`
+   - `Java_com_chaff_app_nativebridge_ChaffNative_nativeIngestChunkToCache(JNIEnv, JClass, JString, JString) -> jstring`
+   - `Java_com_chaff_app_nativebridge_ChaffNative_nativeFinalizeFromCache(JNIEnv, JClass, JString, JString, JString) -> jstring`
    - `Java_com_chaff_app_nativebridge_ChaffNative_nativeShrinkImages(JNIEnv, JClass, JString) -> jstring`
    - All exports use Rust 2024 `#[unsafe(no_mangle)] pub extern "system"`.
 
@@ -91,9 +94,12 @@ flowchart LR
    - Therefore, ALL full-range unsigned 64-bit identifiers and perceptual hashes crossing the JNI JSON boundary (`MediaItemDto.id`, `MemeAssessmentDto.media_id`, `PerceptualHashDto.dhash`, `PerceptualHashDto.phash`, `PlannedUriAction.media_id`, and `ScannedItemSummary.media_id`) MUST be serialized as lossless decimal strings (e.g., `"18446744073709551615"`) and parsed from strings without precision loss.
 3. **Equivalence Invariant**:
    - Partitioning any gallery into arbitrary chunks for `ingest_chunk_json` followed by `finalize_plan_json` MUST produce the exact same `ActionPlan` and `ScanGalleryData` as single-shot `scan_gallery_json`.
-4. **Incremental On-Device Cache (`filesDir/chaff_ingest_cache.json`, `schema_version = 2`)**:
-   - The Android client persists `IngestedRecordDto`s keyed by `(path, size_bytes, modified_epoch_secs)` in app-private storage (`Context.filesDir`) tagged with `"schema_version": 2` (discarding any legacy v1 cache lacking `"schema_version": 2`).
-   - Repeat scans reuse unchanged cached records (re-ingesting an entry only if it is new/modified or newly requires `needs_exact_hash = true` while `exact_hash_computed == false`).
+4. **Rust-Owned Incremental On-Device Cache (`cache_path`, e.g., `filesDir/chaff_ingest_cache.v3.json`, `schema_version = 3`)**:
+   - Rust (`crates/chaff-ffi`) owns reading, merging, pruning, and atomically checkpointing the incremental ingestion cache directly at `cache_path` passed by Kotlin. Kotlin MUST NOT load or pass multi-megabyte cached `IngestedRecord` JSON strings through `org.json.JSONObject`.
+   - `nativeDiffCache(cachePath, entriesJson)` computes size-multiplicity `needs_exact_hash` flags and returns ONLY uncached/changed entry indices, `cache_hits`, and `cache_load_ms`.
+   - `nativeIngestChunkToCache(cachePath, chunkJson)` ingests a batch on the bounded `rayon` pool, merges results into the Rust-managed cache, checkpoints atomically (`<cache_path>.tmp` → rename), and returns ONLY counts, warnings, and timing telemetry (`io_exif_ms`, `decode_ms`, `resize_and_features_ms`, `cache_save_ms`).
+   - `nativeFinalizeFromCache(cachePath, activeEntriesJson, optionsJson)` reads cached records directly inside Rust, refreshes `content_uri` bindings 1-to-1, runs the 6-stage planner, and returns ONLY the lean `ScanResponseDto`.
+   - Legacy cache files lacking `"schema_version": 3` (or corrupt JSON) are safely ignored and rebuilt cleanly.
 5. **Material 3 Live Scan Meter & Cooperative Cancellation**:
    - While scanning, the dashboard displays a determinate progress bar (`0% -> 100%`), exact processed/total photo count (`processed / total`, plus `Cached` vs. `New` breakdown), live throughput (`photos/sec`) + elapsed seconds, current pipeline stage label (`Querying gallery...` -> `Scanning chunks...` -> `Clustering & building plan...`), and a working **Cancel** button (`Job.cancel()`) wrapped in `try / finally` so UI state always resets cleanly.
 
@@ -108,5 +114,5 @@ flowchart LR
 | `REQ-AND-003` | `req_and_003_version_and_lean_ffi_dependency_tree` |
 | `REQ-AND-004` | `req_and_004_mediastore_batch_scan_maps_content_uris_and_honors_face_scores_with_fallback` |
 | `REQ-AND-005` | `req_and_005_invalid_json_and_intercepted_panics_return_safe_error_envelope` |
-| `REQ-AND-006` | `req_and_006_chunked_ingest_and_finalize_matches_single_shot_scan_plan`, `req_and_006_cached_records_dynamically_adapt_to_updated_options_and_error_envelopes`, & `req_and_006_u64_ids_and_perceptual_hashes_serialize_as_lossless_strings_across_org_json` |
+| `REQ-AND-006` | `req_and_006_chunked_ingest_and_finalize_matches_single_shot_scan_plan`, `req_and_006_cached_records_dynamically_adapt_to_updated_options_and_error_envelopes`, `req_and_006_u64_ids_and_perceptual_hashes_serialize_as_lossless_strings_across_org_json`, & `req_and_006_step2_rust_owned_cache_diff_ingest_finalize_equivalence` |
 | `REQ-DIET` over FFI | `req_and_diet_shrink_images_json_compacts_unlocked_and_skips_protected` |
