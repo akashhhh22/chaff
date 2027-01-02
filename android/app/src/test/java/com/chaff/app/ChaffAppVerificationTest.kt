@@ -14,6 +14,7 @@ import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.model.SmartBucket
 import com.chaff.app.model.SocialAppFilter
 import com.chaff.app.model.SocialSubGroupFilter
+import com.chaff.app.worker.AutoFetchScheduler
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -35,13 +36,18 @@ class ChaffAppVerificationTest {
             ?: error("Could not locate AndroidManifest.xml from working dir ${File(".").absolutePath}")
         val xml = manifestFile.readText()
 
-        assertFalse(
-            "REQ-AND-001 violation: INTERNET permission must never appear in AndroidManifest.xml",
-            xml.contains("INTERNET", ignoreCase = true),
-        )
-        assertFalse(
-            "REQ-AND-001 violation: ACCESS_NETWORK_STATE must never appear in AndroidManifest.xml",
-            xml.contains("ACCESS_NETWORK_STATE", ignoreCase = true),
+        val usesPermissionTags = Regex("<uses-permission\\b[^>]*>", RegexOption.DOT_MATCHES_ALL)
+            .findAll(xml)
+            .map { it.value }
+            .toList()
+        val activeNetworkPerms = usesPermissionTags.filter { tag ->
+            (tag.contains("android.permission.INTERNET") ||
+                tag.contains("android.permission.ACCESS_NETWORK_STATE")) &&
+                !tag.contains("tools:node=\"remove\"")
+        }
+        assertTrue(
+            "REQ-AND-001 violation: active network permission found in AndroidManifest.xml: $activeNetworkPerms",
+            activeNetworkPerms.isEmpty(),
         )
         assertFalse(
             "REQ-AND-002 violation: MANAGE_EXTERNAL_STORAGE must never appear in AndroidManifest.xml",
@@ -84,6 +90,10 @@ class ChaffAppVerificationTest {
             assertFalse(
                 "Merged APK manifest must contain zero INTERNET permission",
                 mergedXml.contains("android.permission.INTERNET", ignoreCase = true),
+            )
+            assertFalse(
+                "Merged APK manifest must contain zero ACCESS_NETWORK_STATE permission",
+                mergedXml.contains("android.permission.ACCESS_NETWORK_STATE", ignoreCase = true),
             )
             assertFalse(
                 "Merged APK manifest must contain zero MANAGE_EXTERNAL_STORAGE permission",
@@ -914,6 +924,44 @@ class ChaffAppVerificationTest {
         assertFalse(
             "MainActivity must NEVER use restricted ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
             mainSrc.contains("ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"),
+        )
+    }
+
+    @Test
+    fun step8_auto_fetch_worker_constraints_threshold_and_safety() {
+        val mb = 1024L * 1024L
+        assertFalse(AutoFetchScheduler.shouldNotifyNewClutter(100 * mb, 149 * mb, 50L))
+        assertTrue(AutoFetchScheduler.shouldNotifyNewClutter(100 * mb, 150 * mb, 50L))
+        assertTrue(AutoFetchScheduler.shouldNotifyNewClutter(0L, 60 * mb, 50L))
+        assertFalse(AutoFetchScheduler.shouldNotifyNewClutter(200 * mb, 120 * mb, 50L))
+        assertFalse(AutoFetchScheduler.shouldNotifyNewClutter(0L, 100 * mb, 0L))
+
+        val workerCandidates = listOf(
+            File("src/main/java/com/chaff/app/worker/IncrementalScanWorker.kt"),
+            File("app/src/main/java/com/chaff/app/worker/IncrementalScanWorker.kt"),
+        )
+        val workerSrc = workerCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "IncrementalScanWorker must trigger on MediaStore EXTERNAL_CONTENT_URI",
+            workerSrc.contains("addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)"),
+        )
+        assertTrue(
+            "IncrementalScanWorker must require battery not low",
+            workerSrc.contains("setRequiresBatteryNotLow(true)"),
+        )
+        assertFalse(
+            "IncrementalScanWorker must NEVER delete or trash media automatically",
+            workerSrc.contains("createTrashRequest") || workerSrc.contains("delete("),
+        )
+
+        val gradleCandidates = listOf(
+            File("build.gradle.kts"),
+            File("app/build.gradle.kts"),
+        )
+        val gradleSrc = gradleCandidates.first { it.exists() }.readText()
+        assertTrue(
+            "build.gradle.kts must depend on androidx.work:work-runtime-ktx:2.10.0",
+            gradleSrc.contains("androidx.work:work-runtime-ktx:2.10.0"),
         )
     }
 }

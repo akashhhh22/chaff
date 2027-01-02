@@ -94,6 +94,7 @@ import com.chaff.app.model.SocialSubGroupFilter
 import com.chaff.app.service.ScanForegroundService
 import com.chaff.app.ui.ChaffIcons
 import com.chaff.app.ui.ChaffTheme
+import com.chaff.app.worker.AutoFetchScheduler
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -145,7 +146,11 @@ private fun ChaffRootApp(repository: GalleryRepository) {
 
     var permissionGranted by remember { mutableStateOf(hasGalleryPermission(context)) }
     var engineVersion by remember { mutableStateOf("0.1.0") }
-    var options by remember { mutableStateOf(ScanOptions()) }
+    var options by remember { mutableStateOf(AutoFetchScheduler.loadScanOptions(context)) }
+    var autoFetchEnabled by remember { mutableStateOf(AutoFetchScheduler.isEnabled(context)) }
+    var autoFetchThresholdMb by remember {
+        mutableStateOf(AutoFetchScheduler.getNotifyThresholdMb(context))
+    }
     var isApplyingAction by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf<DashboardSummary?>(null) }
     var lastAppliedCompletion by remember { mutableStateOf(0L) }
@@ -341,6 +346,8 @@ private fun ChaffRootApp(repository: GalleryRepository) {
             DashboardScreen(
                 engineVersion = engineVersion,
                 options = options,
+                autoFetchEnabled = autoFetchEnabled,
+                autoFetchThresholdMb = autoFetchThresholdMb,
                 summary = summary,
                 isScanning = isScanning,
                 scanProgress = scanProgress,
@@ -349,7 +356,19 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
-                onOptionsChange = { updated -> options = updated },
+                onOptionsChange = { updated ->
+                    options = updated
+                    AutoFetchScheduler.saveScanOptions(context, updated)
+                },
+                onAutoFetchChange = { enabled ->
+                    autoFetchEnabled = enabled
+                    AutoFetchScheduler.saveScanOptions(context, options)
+                    AutoFetchScheduler.setEnabled(context, enabled)
+                },
+                onAutoFetchThresholdChange = { mb ->
+                    autoFetchThresholdMb = mb
+                    AutoFetchScheduler.setNotifyThresholdMb(context, mb)
+                },
                 onScanClick = { triggerGalleryScan(options) },
                 onCancelScanClick = { cancelActiveScan() },
                 onDismissBatteryTip = { showBatteryTip = false },
@@ -632,6 +651,8 @@ private fun DisclosureRow(title: String, detail: String) {
 private fun DashboardScreen(
     engineVersion: String,
     options: ScanOptions,
+    autoFetchEnabled: Boolean,
+    autoFetchThresholdMb: Long,
     summary: DashboardSummary?,
     isScanning: Boolean,
     scanProgress: ScanProgressState?,
@@ -639,6 +660,8 @@ private fun DashboardScreen(
     showBatteryTip: Boolean,
     modifier: Modifier = Modifier,
     onOptionsChange: (ScanOptions) -> Unit,
+    onAutoFetchChange: (Boolean) -> Unit,
+    onAutoFetchThresholdChange: (Long) -> Unit,
     onScanClick: () -> Unit,
     onCancelScanClick: () -> Unit,
     onDismissBatteryTip: () -> Unit,
@@ -812,7 +835,11 @@ private fun DashboardScreen(
         item {
             ScanControlsSection(
                 options = options,
+                autoFetchEnabled = autoFetchEnabled,
+                autoFetchThresholdMb = autoFetchThresholdMb,
                 onOptionsChange = onOptionsChange,
+                onAutoFetchChange = onAutoFetchChange,
+                onAutoFetchThresholdChange = onAutoFetchThresholdChange,
             )
         }
 
@@ -919,7 +946,11 @@ private fun LiveScanMeterCard(
 @Composable
 private fun ScanControlsSection(
     options: ScanOptions,
+    autoFetchEnabled: Boolean,
+    autoFetchThresholdMb: Long,
     onOptionsChange: (ScanOptions) -> Unit,
+    onAutoFetchChange: (Boolean) -> Unit,
+    onAutoFetchThresholdChange: (Long) -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -996,6 +1027,50 @@ private fun ScanControlsSection(
                             onClick = { onOptionsChange(options.copy(screenshotTtl = ttl)) },
                             label = { Text(ttl.label) },
                         )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-Fetch New Photos",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Scans newly added photos in the background when battery isn't low. Never auto-deletes.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = autoFetchEnabled,
+                        onCheckedChange = onAutoFetchChange,
+                    )
+                }
+
+                if (autoFetchEnabled) {
+                    Text(
+                        text = "Notify when new clutter reaches",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AutoFetchScheduler.THRESHOLD_OPTIONS_MB.forEach { mb ->
+                            FilterChip(
+                                selected = autoFetchThresholdMb == mb,
+                                onClick = { onAutoFetchThresholdChange(mb) },
+                                label = { Text("$mb MB") },
+                            )
+                        }
                     }
                 }
             }

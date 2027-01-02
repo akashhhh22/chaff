@@ -112,6 +112,14 @@ flowchart LR
    - Overrides `onTimeout(startId: Int, fgsType: Int)` to cancel active work, flush the Rust cache checkpoint atomically, stop foreground mode, and call `stopSelf(startId)` cleanly without crashing.
 4. **Samsung One UI Battery Guidance**:
    - Provides a subtle, non-intrusive, dismissible tip card linking to standard `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` (never restricted `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) so Samsung users can manually select **Battery → Unrestricted**.
+
+### `REQ-AND-008` — Opt-In Auto-Fetch Incremental Scanning (`WorkManager >= 2.10.0`)
+1. Uses `androidx.work:work-runtime-ktx:2.10.0` (Android 15 timeout-safe) with `tools:node="remove"` blocking transitive `INTERNET` and `ACCESS_NETWORK_STATE` permissions so `REQ-AND-001` stays airtight.
+2. `IncrementalScanWorker` is **opt-in (OFF by default)** and scheduled strictly with:
+   - `addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)`
+   - `setRequiresBatteryNotLow(true)`
+3. Execution calls `nativeDiffCache` via `GalleryRepository.scanDeviceGalleryIncrementally`, ingests ONLY newly added/modified photos, updates `chaff_last_scan.json`, and stops cleanly.
+4. **Never deletes anything automatically**; posts a quiet summary notification ONLY when newly detected clutter exceeds the user-configured threshold (default `50 MB`) and `POST_NOTIFICATIONS` is granted.
    - `nativeFinalizeFromCache(cachePath, activeEntriesJson, optionsJson)` reads cached records directly inside Rust, refreshes `content_uri` bindings 1-to-1, runs the 6-stage planner, and returns ONLY the lean `ScanResponseDto`.
    - Legacy cache files lacking `"schema_version": 3` (or corrupt JSON) are safely ignored and rebuilt cleanly.
 5. **Material 3 Live Scan Meter & Cooperative Cancellation**:
