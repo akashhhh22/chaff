@@ -148,6 +148,10 @@ private fun ChaffRootApp(repository: GalleryRepository) {
 
     LaunchedEffect(Unit) {
         engineVersion = repository.loadEngineVersion()
+        val restored = repository.loadLastScan()
+        if (restored != null && summary == null) {
+            summary = restored
+        }
     }
 
     fun triggerGalleryScan(currentOptions: ScanOptions = options) {
@@ -205,7 +209,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
         if (result.resultCode == Activity.RESULT_OK && moved.isNotEmpty()) {
             val movedUris = moved.map { it.contentUri }.toSet()
             val reclaimed = moved.sumOf { it.reclaimableBytes }
-            summary = summary?.let { prev ->
+            val updatedSummary = summary?.let { prev ->
                 val updatedMap = prev.byBucket.mapValues { (_, list) ->
                     list.filterNot { it.contentUri in movedUris }
                 }
@@ -213,6 +217,12 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                     totalReclaimableBytes = (prev.totalReclaimableBytes - reclaimed).coerceAtLeast(0L),
                     byBucket = updatedMap,
                 )
+            }
+            summary = updatedSummary
+            if (updatedSummary != null) {
+                scope.launch {
+                    repository.saveLastScan(updatedSummary)
+                }
             }
             activeBucket = null
             selectedUris = emptySet()
@@ -236,6 +246,26 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 activeBucket = null
                 selectedUris = emptySet()
                 shrinkRes.onSuccess { outcome ->
+                    val targetUris = targets.map { it.contentUri }.toSet()
+                    val removedReclaimable = targets.sumOf { it.reclaimableBytes }
+                    val updatedSummary = summary?.let { prev ->
+                        val updatedMap = prev.byBucket.mapValues { (bucket, list) ->
+                            if (bucket.isGhostDiet) {
+                                list.filterNot { it.contentUri in targetUris }
+                            } else {
+                                list
+                            }
+                        }
+                        prev.copy(
+                            totalReclaimableBytes = (prev.totalReclaimableBytes - removedReclaimable)
+                                .coerceAtLeast(0L),
+                            byBucket = updatedMap,
+                        )
+                    }
+                    summary = updatedSummary
+                    if (updatedSummary != null) {
+                        repository.saveLastScan(updatedSummary)
+                    }
                     snackbarHostState.showSnackbar(
                         "Ghost Diet compacted ${outcome.shrunkCount} photos, saving ${
                             ChaffContract.formatBytes(outcome.totalSavedBytes)
@@ -284,7 +314,7 @@ private fun ChaffRootApp(repository: GalleryRepository) {
                 onOpenBucket = { bucket ->
                     val candidates = summary?.byBucket?.get(bucket).orEmpty()
                     if (candidates.isNotEmpty()) {
-                        selectedUris = candidates.map { it.contentUri }.toSet()
+                        selectedUris = emptySet()
                         activeBucket = bucket
                     }
                 },
@@ -557,6 +587,13 @@ private fun DashboardScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            summary?.timings?.let { timingSnapshot ->
+                                Text(
+                                    text = timingSnapshot.formatSummary(),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
 
                         Button(

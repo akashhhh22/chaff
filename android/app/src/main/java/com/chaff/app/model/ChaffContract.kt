@@ -70,6 +70,28 @@ data class ActionCandidate(
     val reclaimableBytes: Long,
 )
 
+data class ScanTimings(
+    val mediaStoreQueryMs: Long = 0L,
+    val cacheLoadMs: Long = 0L,
+    val jniIngestMs: Long = 0L,
+    val cacheSaveMs: Long = 0L,
+    val jniFinalizeMs: Long = 0L,
+    val ioExifMs: Long = 0L,
+    val decodeMs: Long = 0L,
+    val resizeAndFeaturesMs: Long = 0L,
+) {
+    fun formatSummary(): String =
+        "Query ${mediaStoreQueryMs}ms · Cache ${cacheLoadMs}/${cacheSaveMs}ms · " +
+            "Ingest ${jniIngestMs}ms (IO ${ioExifMs}ms · Dec ${decodeMs}ms · Feat ${resizeAndFeaturesMs}ms) · " +
+            "Plan ${jniFinalizeMs}ms"
+
+    fun formatLogLine(totalPhotos: Int, cachedPhotos: Int, newPhotos: Int): String =
+        "photos=$totalPhotos cached=$cachedPhotos new=$newPhotos " +
+            "mediaStoreQueryMs=$mediaStoreQueryMs cacheLoadMs=$cacheLoadMs " +
+            "jniIngestMs=$jniIngestMs cacheSaveMs=$cacheSaveMs jniFinalizeMs=$jniFinalizeMs " +
+            "ioExifMs=$ioExifMs decodeMs=$decodeMs resizeAndFeaturesMs=$resizeAndFeaturesMs"
+}
+
 data class DashboardSummary(
     val runId: String,
     val scannedFiles: Int,
@@ -78,6 +100,7 @@ data class DashboardSummary(
     val totalReclaimableBytes: Long,
     val warningsCount: Int,
     val byBucket: Map<SmartBucket, List<ActionCandidate>>,
+    val timings: ScanTimings? = null,
 ) {
     fun bucketBytes(bucket: SmartBucket): Long =
         byBucket[bucket].orEmpty().sumOf { it.reclaimableBytes }
@@ -117,6 +140,9 @@ data class CachePartitionResult(
 data class ParsedChunkOutput(
     val records: List<CachedIngestEntry>,
     val warnings: List<JSONObject>,
+    val ioExifMs: Long = 0L,
+    val decodeMs: Long = 0L,
+    val resizeAndFeaturesMs: Long = 0L,
 )
 
 enum class ScanStage(val label: String) {
@@ -412,9 +438,18 @@ object ChaffContract {
             warningsJson.optJSONObject(i)?.let { parsedWarnings.add(it) }
         }
 
+        val timingsObj = data.optJSONObject("timings")
+        val ioExifMs = timingsObj?.optLong("io_exif_ms", 0L)?.coerceAtLeast(0L) ?: 0L
+        val decodeMs = timingsObj?.optLong("decode_ms", 0L)?.coerceAtLeast(0L) ?: 0L
+        val resizeAndFeaturesMs =
+            timingsObj?.optLong("resize_and_features_ms", 0L)?.coerceAtLeast(0L) ?: 0L
+
         ParsedChunkOutput(
             records = parsedRecords,
             warnings = parsedWarnings,
+            ioExifMs = ioExifMs,
+            decodeMs = decodeMs,
+            resizeAndFeaturesMs = resizeAndFeaturesMs,
         )
     }
 
@@ -443,5 +478,106 @@ object ChaffContract {
             .put("now_epoch_secs", nowEpochSecs)
             .put("run_id", "android-$nowEpochSecs")
             .toString()
+    }
+
+    fun dashboardSummaryToJson(summary: DashboardSummary): JSONObject {
+        val bucketsObj = JSONObject()
+        for (bucket in SmartBucket.entries) {
+            val arr = JSONArray()
+            for (item in summary.byBucket[bucket].orEmpty()) {
+                arr.put(
+                    JSONObject()
+                        .put("media_id", item.mediaId)
+                        .put("path", item.path)
+                        .put("content_uri", item.contentUri)
+                        .put("clutter_kind", item.clutterKind)
+                        .put("action_kind", item.actionKind)
+                        .put("reason", item.reason)
+                        .put("confidence", item.confidence)
+                        .put("meme_score", item.memeScore)
+                        .put("reclaimable_bytes", item.reclaimableBytes),
+                )
+            }
+            bucketsObj.put(bucket.name, arr)
+        }
+
+        val out = JSONObject()
+            .put("run_id", summary.runId)
+            .put("scanned_files", summary.scannedFiles)
+            .put("face_shielded_count", summary.faceShieldedCount)
+            .put("protected_count", summary.protectedCount)
+            .put("total_reclaimable_bytes", summary.totalReclaimableBytes)
+            .put("warnings_count", summary.warningsCount)
+            .put("by_bucket", bucketsObj)
+
+        summary.timings?.let { t ->
+            out.put(
+                "timings",
+                JSONObject()
+                    .put("mediaStoreQueryMs", t.mediaStoreQueryMs)
+                    .put("cacheLoadMs", t.cacheLoadMs)
+                    .put("jniIngestMs", t.jniIngestMs)
+                    .put("cacheSaveMs", t.cacheSaveMs)
+                    .put("jniFinalizeMs", t.jniFinalizeMs)
+                    .put("ioExifMs", t.ioExifMs)
+                    .put("decodeMs", t.decodeMs)
+                    .put("resizeAndFeaturesMs", t.resizeAndFeaturesMs),
+            )
+        }
+
+        return out
+    }
+
+    fun dashboardSummaryFromJson(root: JSONObject): DashboardSummary {
+        val bucketsObj = root.optJSONObject("by_bucket") ?: JSONObject()
+        val grouped = LinkedHashMap<SmartBucket, List<ActionCandidate>>(SmartBucket.entries.size)
+        for (bucket in SmartBucket.entries) {
+            val arr = bucketsObj.optJSONArray(bucket.name) ?: JSONArray()
+            val list = ArrayList<ActionCandidate>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val uri = item.optString("content_uri", "")
+                if (uri.isBlank()) continue
+                list.add(
+                    ActionCandidate(
+                        mediaId = item.optString("media_id", i.toString()),
+                        path = item.optString("path", ""),
+                        contentUri = uri,
+                        bucket = bucket,
+                        clutterKind = item.optString("clutter_kind", "Meme"),
+                        actionKind = item.optString("action_kind", "AutoTrash"),
+                        reason = item.optString("reason", ""),
+                        confidence = item.optInt("confidence", 0),
+                        memeScore = item.optInt("meme_score", 0),
+                        reclaimableBytes = item.optLong("reclaimable_bytes", 0L),
+                    ),
+                )
+            }
+            grouped[bucket] = list
+        }
+
+        val timings = root.optJSONObject("timings")?.let { t ->
+            ScanTimings(
+                mediaStoreQueryMs = t.optLong("mediaStoreQueryMs", 0L),
+                cacheLoadMs = t.optLong("cacheLoadMs", 0L),
+                jniIngestMs = t.optLong("jniIngestMs", 0L),
+                cacheSaveMs = t.optLong("cacheSaveMs", 0L),
+                jniFinalizeMs = t.optLong("jniFinalizeMs", 0L),
+                ioExifMs = t.optLong("ioExifMs", 0L),
+                decodeMs = t.optLong("decodeMs", 0L),
+                resizeAndFeaturesMs = t.optLong("resizeAndFeaturesMs", 0L),
+            )
+        }
+
+        return DashboardSummary(
+            runId = root.optString("run_id", ""),
+            scannedFiles = root.optInt("scanned_files", 0),
+            faceShieldedCount = root.optInt("face_shielded_count", 0),
+            protectedCount = root.optInt("protected_count", 0),
+            totalReclaimableBytes = root.optLong("total_reclaimable_bytes", 0L),
+            warningsCount = root.optInt("warnings_count", 0),
+            byBucket = grouped,
+            timings = timings,
+        )
     }
 }

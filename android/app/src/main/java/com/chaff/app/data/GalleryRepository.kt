@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
 import android.util.LruCache
 import android.util.Size
 import com.chaff.app.model.ActionCandidate
@@ -19,6 +20,7 @@ import com.chaff.app.model.IngestCacheKey
 import com.chaff.app.model.ScanOptions
 import com.chaff.app.model.ScanProgressState
 import com.chaff.app.model.ScanStage
+import com.chaff.app.model.ScanTimings
 import com.chaff.app.model.ShrinkSummary
 import com.chaff.app.nativebridge.ChaffNative
 import kotlinx.coroutines.Dispatchers
@@ -31,9 +33,11 @@ import java.io.File
 class GalleryRepository(
     private val contentResolver: ContentResolver,
     private val cacheStore: IngestCacheStore,
+    private val lastScanStore: LastScanStore,
     private val onScanMediaPaths: (Array<String>) -> Unit,
 ) {
     private val cacheLock = Any()
+    private val lastScanLock = Any()
 
     private val thumbnailCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int =
@@ -43,6 +47,16 @@ class GalleryRepository(
     suspend fun loadEngineVersion(): String = withContext(Dispatchers.IO) {
         runCatching { ChaffContract.parseNativeVersion(ChaffNative.nativeVersion()) }
             .getOrDefault("0.1.0")
+    }
+
+    suspend fun loadLastScan(): DashboardSummary? = withContext(Dispatchers.IO) {
+        synchronized(lastScanLock) { lastScanStore.load() }
+    }
+
+    suspend fun saveLastScan(summary: DashboardSummary) = withContext(Dispatchers.IO) {
+        runCatching {
+            synchronized(lastScanLock) { lastScanStore.save(summary) }
+        }
     }
 
     /**
@@ -58,10 +72,14 @@ class GalleryRepository(
         onProgress(ScanProgressState(stage = ScanStage.QUERYING))
 
         currentCoroutineContext().ensureActive()
+        val tQueryStart = SystemClock.elapsedRealtime()
         val entries = queryMediaStoreEntries()
+        val mediaStoreQueryMs = (SystemClock.elapsedRealtime() - tQueryStart).coerceAtLeast(0L)
         currentCoroutineContext().ensureActive()
 
+        val tCacheLoadStart = SystemClock.elapsedRealtime()
         val existingCache = synchronized(cacheLock) { cacheStore.load() }
+        val cacheLoadMs = (SystemClock.elapsedRealtime() - tCacheLoadStart).coerceAtLeast(0L)
         val partition = ChaffContract.partitionWithCache(entries, existingCache)
 
         val totalPhotos = entries.size
@@ -70,6 +88,11 @@ class GalleryRepository(
 
         val newlyIngestedByPath = LinkedHashMap<String, CachedIngestEntry>(newTotal)
         val accumulatedWarnings = ArrayList<JSONObject>()
+
+        var jniIngestMs = 0L
+        var totalIoExifMs = 0L
+        var totalDecodeMs = 0L
+        var totalResizeAndFeaturesMs = 0L
 
         val chunkLoopStartedMs = SystemClock.elapsedRealtime()
         onProgress(
@@ -95,12 +118,18 @@ class GalleryRepository(
 
                     val batchByPath = batch.associate { it.entry.path to it.entry }
                     val chunkReqJson = ChaffContract.buildIngestChunkRequestJson(batch, options)
+                    val tChunkJni = SystemClock.elapsedRealtime()
                     val chunkRespJson = ChaffNative.nativeIngestChunk(chunkReqJson)
+                    jniIngestMs += (SystemClock.elapsedRealtime() - tChunkJni).coerceAtLeast(0L)
 
                     currentCoroutineContext().ensureActive()
                     val parsedChunk = ChaffContract
                         .parseIngestChunkResponseJson(chunkRespJson, batchByPath)
                         .getOrThrow()
+
+                    totalIoExifMs += parsedChunk.ioExifMs
+                    totalDecodeMs += parsedChunk.decodeMs
+                    totalResizeAndFeaturesMs += parsedChunk.resizeAndFeaturesMs
 
                     for (cachedEntry in parsedChunk.records) {
                         newlyIngestedByPath[cachedEntry.key.path] = cachedEntry
@@ -187,11 +216,13 @@ class GalleryRepository(
             }
         }
 
+        val tCacheSaveStart = SystemClock.elapsedRealtime()
         runCatching {
             synchronized(cacheLock) {
                 cacheStore.save(activeCacheEntries)
             }
         }
+        val cacheSaveMs = (SystemClock.elapsedRealtime() - tCacheSaveStart).coerceAtLeast(0L)
 
         currentCoroutineContext().ensureActive()
         val nowEpochSecs = System.currentTimeMillis() / 1000L
@@ -201,8 +232,31 @@ class GalleryRepository(
             options = options,
             nowEpochSecs = nowEpochSecs,
         )
+        val tFinalizeStart = SystemClock.elapsedRealtime()
         val finalizeRespJson = ChaffNative.nativeFinalizePlan(finalizeReqJson)
-        ChaffContract.parseScanResponseJson(finalizeRespJson).getOrThrow()
+        val jniFinalizeMs = (SystemClock.elapsedRealtime() - tFinalizeStart).coerceAtLeast(0L)
+        val timings = ScanTimings(
+            mediaStoreQueryMs = mediaStoreQueryMs,
+            cacheLoadMs = cacheLoadMs,
+            jniIngestMs = jniIngestMs,
+            cacheSaveMs = cacheSaveMs,
+            jniFinalizeMs = jniFinalizeMs,
+            ioExifMs = totalIoExifMs,
+            decodeMs = totalDecodeMs,
+            resizeAndFeaturesMs = totalResizeAndFeaturesMs,
+        )
+        val summary = ChaffContract
+            .parseScanResponseJson(finalizeRespJson)
+            .getOrThrow()
+            .copy(timings = timings)
+
+        Log.i("ChaffPerf", timings.formatLogLine(totalPhotos, cachedPhotos, newTotal))
+        runCatching {
+            synchronized(lastScanLock) {
+                lastScanStore.save(summary)
+            }
+        }
+        summary
     }
 
     suspend fun shrinkSelectedCandidates(candidates: List<ActionCandidate>): Result<ShrinkSummary> =
@@ -308,12 +362,14 @@ class GalleryRepository(
     companion object {
         private const val DEFAULT_CHUNK_SIZE = 36
         private const val CACHE_FILENAME = "chaff_ingest_cache.json"
+        private const val LAST_SCAN_FILENAME = "chaff_last_scan.json"
 
         fun fromContext(context: android.content.Context): GalleryRepository {
             val appCtx = context.applicationContext
             return GalleryRepository(
                 contentResolver = appCtx.contentResolver,
                 cacheStore = IngestCacheStore(File(appCtx.filesDir, CACHE_FILENAME)),
+                lastScanStore = LastScanStore(File(appCtx.filesDir, LAST_SCAN_FILENAME)),
                 onScanMediaPaths = { paths ->
                     MediaScannerConnection.scanFile(appCtx, paths, null, null)
                 },

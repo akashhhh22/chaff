@@ -925,3 +925,63 @@ fn req_and_006_u64_ids_and_perceptual_hashes_serialize_as_lossless_strings_acros
     assert!(data.items.iter().any(|i| i.media_id == A55_LARGE_ID));
     assert!(data.items.iter().any(|i| i.media_id == MAX_U64_ID));
 }
+
+/// Step 1 telemetry: `ingest_chunk_json` reports per-phase `io_exif_ms`, `decode_ms`, and
+/// `resize_and_features_ms` inside `data.timings` for both `needs_exact_hash = true` and `false`.
+#[test]
+fn step1_ingest_chunk_reports_phase_timing_telemetry() {
+    let sandbox = FfiSandbox::new("step1_timings");
+    let now_secs = 1_800_400_000u64;
+
+    let meme_bytes = synth_meme_png(640, 640);
+    let portrait_bytes = synth_skin_portrait_png(640, 800);
+    let mut entries = Vec::new();
+    for i in 0..4u64 {
+        let bytes = if i % 2 == 0 {
+            &meme_bytes
+        } else {
+            &portrait_bytes
+        };
+        let path = sandbox.write_with_mtime(
+            &format!("WhatsApp Images/IMG-20270102-WA000{i}.png"),
+            bytes,
+            now_secs - i * 10,
+        );
+        entries.push(AndroidMediaEntry {
+            path: path.to_string_lossy().into_owned(),
+            content_uri: format!("content://media/external/images/media/{}", 900 + i),
+            size_bytes: Some(bytes.len() as u64),
+            modified_epoch_secs: Some(now_secs - i * 10),
+            needs_exact_hash: Some(i % 2 == 0),
+        });
+    }
+
+    let req = IngestChunkRequest {
+        entries,
+        ..IngestChunkRequest::default()
+    };
+    let raw = ingest_chunk_json(&serde_json::to_string(&req).unwrap());
+    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(val["ok"], serde_json::Value::Bool(true));
+
+    let timings = val["data"]["timings"]
+        .as_object()
+        .expect("data.timings object must be present");
+    let io_ms = timings
+        .get("io_exif_ms")
+        .and_then(serde_json::Value::as_u64)
+        .expect("io_exif_ms must be present as u64");
+    let decode_ms = timings
+        .get("decode_ms")
+        .and_then(serde_json::Value::as_u64)
+        .expect("decode_ms must be present as u64");
+    let feat_ms = timings
+        .get("resize_and_features_ms")
+        .and_then(serde_json::Value::as_u64)
+        .expect("resize_and_features_ms must be present as u64");
+
+    assert!(
+        io_ms + decode_ms + feat_ms > 0,
+        "expected non-zero measured chunk timing telemetry, got io={io_ms}ms decode={decode_ms}ms features={feat_ms}ms"
+    );
+}

@@ -1,14 +1,17 @@
 package com.chaff.app
 
 import com.chaff.app.data.IngestCacheStore
+import com.chaff.app.data.LastScanStore
 import com.chaff.app.model.ActionCandidate
 import com.chaff.app.model.CachedIngestEntry
 import com.chaff.app.model.ChaffContract
+import com.chaff.app.model.DashboardSummary
 import com.chaff.app.model.GalleryInputEntry
 import com.chaff.app.model.IngestCacheKey
 import com.chaff.app.model.ScanOptions
 import com.chaff.app.model.ScanProgressState
 import com.chaff.app.model.ScanStage
+import com.chaff.app.model.ScanTimings
 import com.chaff.app.model.ScreenshotTtlOption
 import com.chaff.app.model.SmartBucket
 import org.json.JSONObject
@@ -589,5 +592,123 @@ class ChaffAppVerificationTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun step1_on_open_bucket_starts_with_empty_selection_for_safety() {
+        val candidates = listOf(
+            File("src/main/java/com/chaff/app/MainActivity.kt"),
+            File("app/src/main/java/com/chaff/app/MainActivity.kt"),
+        )
+        val mainActivity = candidates.firstOrNull { it.exists() }
+            ?: error("Could not locate MainActivity.kt from working dir ${File(".").absolutePath}")
+        val src = mainActivity.readText()
+        val openBucketStart = src.indexOf("onOpenBucket = {")
+        assertTrue("onOpenBucket handler must exist in MainActivity.kt", openBucketStart >= 0)
+        val openBucketSnippet = src.substring(openBucketStart, (openBucketStart + 360).coerceAtMost(src.length))
+
+        assertTrue(
+            "Opening a bucket MUST default selectedUris to emptySet() so nothing is pre-selected for deletion",
+            openBucketSnippet.contains("selectedUris = emptySet()"),
+        )
+        assertFalse(
+            "onOpenBucket MUST NOT pre-select all candidates",
+            openBucketSnippet.contains("candidates.map { it.contentUri }.toSet()"),
+        )
+    }
+
+    @Test
+    fun step1_last_scan_store_persists_dashboard_summary_with_u64_ids_and_timings() {
+        val tempDir = Files.createTempDirectory("chaff_last_scan_test").toFile()
+        try {
+            val file = File(tempDir, "chaff_last_scan.json")
+            val store = LastScanStore(file)
+
+            assertEquals(null, store.load())
+
+            val u64MaxStr = "18446744073709551615"
+            val timings = ScanTimings(
+                mediaStoreQueryMs = 142L,
+                cacheLoadMs = 18L,
+                jniIngestMs = 3_840L,
+                cacheSaveMs = 26L,
+                jniFinalizeMs = 14L,
+                ioExifMs = 950L,
+                decodeMs = 2_310L,
+                resizeAndFeaturesMs = 580L,
+            )
+            val meme = ActionCandidate(
+                mediaId = u64MaxStr,
+                path = "/storage/emulated/0/WhatsApp Images/IMG-WA01.jpg",
+                contentUri = "content://media/external/images/media/42",
+                bucket = SmartBucket.MEMES,
+                clutterKind = "Meme",
+                actionKind = "AutoTrash",
+                reason = "Meme candidate (88/100)",
+                confidence = 88,
+                memeScore = 88,
+                reclaimableBytes = 512_000L,
+            )
+            val summary = DashboardSummary(
+                runId = "android-step1",
+                scannedFiles = 120,
+                faceShieldedCount = 9,
+                protectedCount = 15,
+                totalReclaimableBytes = 512_000L,
+                warningsCount = 1,
+                byBucket = SmartBucket.entries.associateWith { bucket ->
+                    if (bucket == SmartBucket.MEMES) listOf(meme) else emptyList()
+                },
+                timings = timings,
+            )
+
+            store.save(summary)
+            assertFalse(File(tempDir, "chaff_last_scan.json.tmp").exists())
+
+            val reloaded = store.load()
+            assertEquals(summary, reloaded)
+            assertEquals(u64MaxStr, reloaded?.byBucket?.getValue(SmartBucket.MEMES)?.single()?.mediaId)
+
+            val summaryText = reloaded?.timings?.formatSummary().orEmpty()
+            assertTrue(summaryText.contains("142ms"))
+            assertTrue(summaryText.contains("3840ms") || summaryText.contains("3.8s"))
+            assertTrue(summaryText.contains("14ms"))
+
+            // Corrupt file recovers cleanly to null
+            file.writeText("{corrupt")
+            assertEquals(null, store.load())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun step1_parse_ingest_chunk_response_extracts_rust_timing_fields() {
+        val entry = GalleryInputEntry(
+            path = "/storage/emulated/0/DCIM/Camera/IMG_T.jpg",
+            contentUri = "content://media/external/images/media/901",
+            sizeBytes = 300_000L,
+            modifiedEpochSecs = 1_798_950_000L,
+        )
+        val raw = """
+            {
+              "ok": true,
+              "data": {
+                "records": [],
+                "warnings": [],
+                "timings": {
+                  "io_exif_ms": 115,
+                  "decode_ms": 420,
+                  "resize_and_features_ms": 87
+                }
+              }
+            }
+        """.trimIndent()
+        val parsed = ChaffContract
+            .parseIngestChunkResponseJson(raw, mapOf(entry.path to entry))
+            .getOrThrow()
+        assertEquals(115L, parsed.ioExifMs)
+        assertEquals(420L, parsed.decodeMs)
+        assertEquals(87L, parsed.resizeAndFeaturesMs)
     }
 }

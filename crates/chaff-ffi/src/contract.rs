@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chaff_core::{
-    ActionKind, CameraExif, ChaffConfig, ClutterKind, ConfidenceScore, DietOutcome, Disposition,
-    FaceDetector, FolderOrigin, HeuristicFaceDetector, IngestedRecord, LumaStats, MediaId,
-    MediaItem, MemeAssessment, MemeSignal, NoopFaceDetector, PerceptualHash, PlannedAction,
-    ProtectionLock, QualityScore, ScanEntryInput, ScanReport, ScanResult, ScanWarning,
-    discover_media_files, finalize_ingested_records, ingest_entries_chunk, scan_entries_and_plan,
-    shrink_image_atomic,
+    ActionKind, CameraExif, ChaffConfig, ChunkIngestTimings, ClutterKind, ConfidenceScore,
+    DietOutcome, Disposition, FaceDetector, FolderOrigin, HeuristicFaceDetector, IngestedRecord,
+    LumaStats, MediaId, MediaItem, MemeAssessment, MemeSignal, NoopFaceDetector, PerceptualHash,
+    PlannedAction, ProtectionLock, QualityScore, ScanEntryInput, ScanReport, ScanResult,
+    ScanWarning, discover_media_files, finalize_ingested_records, ingest_entries_chunk,
+    scan_entries_and_plan, shrink_image_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -331,6 +331,8 @@ impl From<IngestedRecordDto> for IngestedRecord {
 pub struct IngestChunkData {
     pub records: Vec<IngestedRecordDto>,
     pub warnings: Vec<ScanWarning>,
+    #[serde(default)]
+    pub timings: ChunkIngestTimings,
 }
 
 /// Alias for [`IngestChunkData`] (`REQ-AND-006`).
@@ -872,6 +874,7 @@ pub fn ingest_chunk_json(request_json: &str) -> String {
         Ok(IngestChunkData {
             records: out.records.into_iter().map(IngestedRecordDto::from).collect(),
             warnings: out.warnings,
+            timings: out.timings,
         })
     })
 }

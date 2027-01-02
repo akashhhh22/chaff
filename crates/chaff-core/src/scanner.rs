@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use image::{DynamicImage, ImageReader, Limits};
 use rayon::prelude::*;
@@ -136,11 +136,21 @@ pub struct IngestedRecord {
     pub exact_hash_computed: bool,
 }
 
+/// Cumulative worker-thread timing breakdown (milliseconds) across a chunk ingestion batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChunkIngestTimings {
+    pub io_exif_ms: u64,
+    pub decode_ms: u64,
+    pub resize_and_features_ms: u64,
+}
+
 /// Output of ingesting a single batch of media entries (`REQ-AND-006`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ChunkIngestResult {
     pub records: Vec<IngestedRecord>,
     pub warnings: Vec<ScanWarning>,
+    #[serde(default)]
+    pub timings: ChunkIngestTimings,
 }
 
 type IngestedMedia = IngestedRecord;
@@ -212,17 +222,25 @@ pub fn discover_media_files(root: &Path) -> Result<Vec<PathBuf>, ChaffError> {
     Ok(discovered)
 }
 
+#[derive(Default)]
+struct PhaseDurations {
+    io_exif: Duration,
+    decode: Duration,
+    resize_and_features: Duration,
+}
+
 fn ingest_entry(
     entry: &ScanEntryInput,
     config: &ChaffConfig,
     fallback_face_detector: &dyn FaceDetector,
-) -> Result<IngestedMedia, ScanWarning> {
+) -> Result<(IngestedMedia, PhaseDurations), ScanWarning> {
     let path = &entry.path;
     let warn = |reason: String| ScanWarning {
         path: path.to_path_buf(),
         reason,
     };
 
+    let t_io = Instant::now();
     let meta = fs::metadata(path).map_err(|e| warn(e.to_string()))?;
     let disk_len = meta.len();
     if disk_len > MAX_INGEST_FILE_BYTES {
@@ -242,7 +260,7 @@ fn ingest_entry(
             .map_or(0, |d| d.as_secs())
     });
 
-    let (effective_size, id, blake3_hash, exif, dyn_img, exact_hash_computed) =
+    let (effective_size, id, blake3_hash, exif, dyn_img, exact_hash_computed, io_exif, decode) =
         if entry.needs_exact_hash {
             let raw_bytes = fs::read(path).map_err(|e| warn(e.to_string()))?;
             let actual_size = raw_bytes.len() as u64;
@@ -257,13 +275,26 @@ fn ingest_entry(
             let item_id = MediaId::from_path_and_size(path, eff_size);
             let digest = hash_bytes_blake3(&raw_bytes);
             let parsed_exif = parse_camera_exif_from_bytes(&raw_bytes);
+            let io_dur = t_io.elapsed();
+
+            let t_decode = Instant::now();
             let mut reader = ImageReader::new(Cursor::new(&raw_bytes))
                 .with_guessed_format()
                 .map_err(|e| warn(e.to_string()))?;
             reader.limits(safe_image_limits());
             let decoded = reader.decode().map_err(|e| warn(e.to_string()))?;
+            let decode_dur = t_decode.elapsed();
             drop(raw_bytes);
-            (eff_size, item_id, digest, parsed_exif, decoded, true)
+            (
+                eff_size,
+                item_id,
+                digest,
+                parsed_exif,
+                decoded,
+                true,
+                io_dur,
+                decode_dur,
+            )
         } else {
             let eff_size = if entry.size_bytes.is_some() {
                 byte_size
@@ -275,14 +306,27 @@ fn ingest_entry(
                 let mut exif_reader = BufReader::new(file);
                 parse_camera_exif_from_reader(&mut exif_reader)
             });
+            let sentinel = unique_size_sentinel_hash(item_id, eff_size, path);
+            let io_dur = t_io.elapsed();
+
+            let t_decode = Instant::now();
             let decode_file = File::open(path).map_err(|e| warn(e.to_string()))?;
             let mut reader = ImageReader::new(BufReader::new(decode_file))
                 .with_guessed_format()
                 .map_err(|e| warn(e.to_string()))?;
             reader.limits(safe_image_limits());
             let decoded = reader.decode().map_err(|e| warn(e.to_string()))?;
-            let sentinel = unique_size_sentinel_hash(item_id, eff_size, path);
-            (eff_size, item_id, sentinel, parsed_exif, decoded, false)
+            let decode_dur = t_decode.elapsed();
+            (
+                eff_size,
+                item_id,
+                sentinel,
+                parsed_exif,
+                decoded,
+                false,
+                io_dur,
+                decode_dur,
+            )
         };
 
     let (w, h) = (dyn_img.width(), dyn_img.height());
@@ -290,6 +334,7 @@ fn ingest_entry(
         return Err(warn("image has zero width or height".to_owned()));
     }
 
+    let t_feat = Instant::now();
     let perceptual_hash =
         compute_perceptual_hash(&dyn_img).map_err(|e| warn(e.to_string()))?;
     let quality_score = score_image_quality(&dyn_img, config.preview_max_edge)
@@ -338,16 +383,24 @@ fn ingest_entry(
 
     // REQ-ARCH-003: explicitly drop the decoded bitmap inside the rayon worker closure.
     drop(dyn_img);
+    let resize_and_features = t_feat.elapsed();
 
-    Ok(IngestedMedia {
-        item,
-        content_uri: entry.content_uri.clone(),
-        quality_score,
-        luma_stats,
-        flat_ui_ratio,
-        meme_assessment,
-        exact_hash_computed,
-    })
+    Ok((
+        IngestedMedia {
+            item,
+            content_uri: entry.content_uri.clone(),
+            quality_score,
+            luma_stats,
+            flat_ui_ratio,
+            meme_assessment,
+            exact_hash_computed,
+        },
+        PhaseDurations {
+            io_exif,
+            decode,
+            resize_and_features,
+        },
+    ))
 }
 
 fn is_camera_keeper(item: &MediaItem) -> bool {
@@ -390,7 +443,7 @@ pub fn ingest_entries_chunk(
     config: &ChaffConfig,
     fallback_face_detector: &dyn FaceDetector,
 ) -> ChunkIngestResult {
-    let run_batch = || -> Vec<Result<IngestedRecord, ScanWarning>> {
+    let run_batch = || -> Vec<Result<(IngestedRecord, PhaseDurations), ScanWarning>> {
         entries
             .par_iter()
             .map(|entry| ingest_entry(entry, config, fallback_face_detector))
@@ -404,14 +457,30 @@ pub fn ingest_entries_chunk(
 
     let mut records = Vec::with_capacity(ingested_results.len());
     let mut warnings = Vec::new();
+    let mut total_io = Duration::ZERO;
+    let mut total_decode = Duration::ZERO;
+    let mut total_feat = Duration::ZERO;
     for res in ingested_results {
         match res {
-            Ok(rec) => records.push(rec),
+            Ok((rec, dur)) => {
+                total_io += dur.io_exif;
+                total_decode += dur.decode;
+                total_feat += dur.resize_and_features;
+                records.push(rec);
+            }
             Err(w) => warnings.push(w),
         }
     }
 
-    ChunkIngestResult { records, warnings }
+    ChunkIngestResult {
+        records,
+        warnings,
+        timings: ChunkIngestTimings {
+            io_exif_ms: total_io.as_millis() as u64,
+            decode_ms: total_decode.as_millis() as u64,
+            resize_and_features_ms: total_feat.as_millis() as u64,
+        },
+    }
 }
 
 /// Runs the deterministic 6-stage Chaff planning pipeline over pre-ingested [`IngestedRecord`]s
